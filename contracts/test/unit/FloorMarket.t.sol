@@ -13,6 +13,7 @@ import {PrecompileView} from "../../src/views/PrecompileView.sol";
 import {FloorFixture} from "../helpers/FloorFixture.sol";
 import {FloorDeployment} from "../invariant/FloorHandler.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {IERC20Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {Vm} from "forge-std/Vm.sol";
@@ -378,6 +379,32 @@ contract FloorMarketTest is FloorFixture {
         _expectSettlementError(id, _settlement(id, 90e18), IFloorMarket.HedgeAlreadySettled.selector);
     }
 
+    function test_underfundedTreasuryLeavesSettlementPendingUntilFullPayoff() public {
+        uint256 id = _request(MAX_PREMIUM);
+        _fund(id);
+        vm.warp(_market.getRequest(id).expiry);
+        IHedgeAttestor.Settlement memory settlement = _settlement(id, 60e18);
+        bytes[] memory signatures = _sign(_deployment.attestor.settlementDigest(settlement));
+        address treasury = _market.hedgeTreasury();
+        _usdc.mint(treasury, 2400 * UNIT - MAX_PREMIUM);
+        vm.prank(treasury);
+        _usdc.approve(address(_market), 3000 * UNIT);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(IERC20Errors.ERC20InsufficientBalance.selector, treasury, 2400 * UNIT, 3000 * UNIT)
+        );
+        _market.settleHedge(id, settlement, signatures);
+        assertFalse(_market.getLoan(id).hedgeSettled);
+        assertEq(_market.getLoan(id).payoff, 0);
+        assertEq(_usdc.balanceOf(treasury), 2400 * UNIT);
+
+        _usdc.mint(treasury, 600 * UNIT);
+        _market.settleHedge(id, settlement, signatures);
+        assertTrue(_market.getLoan(id).hedgeSettled);
+        assertEq(_market.getLoan(id).payoff, 3000 * UNIT);
+        assertEq(_usdc.balanceOf(address(_market)), 3000 * UNIT);
+    }
+
     function test_repaidLoanCreditsSettlementFromAcceptedTreasury() public {
         uint256 id = _request(MAX_PREMIUM);
         _fund(id);
@@ -423,6 +450,39 @@ contract FloorMarketTest is FloorFixture {
         _settle(id, 80e18);
         assertEq(_market.getLoan(id).vaultReceived, repayment);
         assertEq(_market.claimable(_borrower), price - repayment + 1000 * UNIT);
+    }
+
+    function test_lightpaperFullPutAndThinAuctionLeavePrincipalLoss() public {
+        // The 105% to 50% curve drops one percentage point per minute, reaching exactly 80% after 25 minutes.
+        IFloorMarket.Params memory p = _market.params();
+        p.auctionDuration = 55 minutes;
+        _market.setParams(p);
+
+        uint256 assetsBefore = _vault.totalAssets();
+        uint256 id = _request(MAX_PREMIUM);
+        _fund(id);
+        assertEq(_usdc.balanceOf(_borrower), 8375 * UNIT);
+        assertEq(_market.getLoan(id).repayment, 8_516_301_370);
+
+        IFloorMarket.Request memory r = _market.getRequest(id);
+        vm.warp(r.expiry);
+        _settle(id, 60e18);
+        assertEq(_market.getLoan(id).payoff, 3000 * UNIT);
+
+        vm.warp(uint256(r.expiry) + r.terms.gracePeriod + 1);
+        _market.startAuction(id);
+        vm.warp(vm.getBlockTimestamp() + 25 minutes);
+        assertEq(_market.buy(id), 4800 * UNIT);
+
+        // Only missing principal is bad debt. The vault earns no interest on this loan.
+        vm.expectEmit(address(_market));
+        emit IFloorMarket.LoanResolved(id, 7800 * UNIT, 0, 0, 700 * UNIT);
+        vm.expectEmit(address(_vault));
+        emit IFloorVault.BadDebt(PRINCIPAL, 7800 * UNIT, 700 * UNIT);
+        _market.resolve(id);
+        assertEq(_market.getLoan(id).vaultReceived, 7800 * UNIT);
+        assertEq(_vault.outstandingPrincipal(), 0);
+        assertEq(_vault.totalAssets(), assetsBefore - 700 * UNIT);
     }
 
     function _expiry() private view returns (uint64) {
