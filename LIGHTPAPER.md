@@ -32,9 +32,11 @@ Put up 100 tokens worth \$100 each and choose the \$90 strike. Suppose you're of
 
 The lender earns the interest and gets a matched hedge before putting principal at risk. If the stock falls and the borrower doesn't repay, the put can deliver cash while the collateral is losing value. That's a better starting point than counting on a buyer showing up at your liquidation level in the middle of a selloff.
 
-The lender still needs the sale and the settlement to clear. Suppose the stock settles at \$60 and the borrower defaults. The option owes \$3,000, but only \$2,400 is recovered. The tokens fetch \$5,400 in a thin market. That leaves the lender with \$7,800 and a \$700 principal loss. A buffer is there to absorb some of that gap. Here it isn't enough. And even a put that pays in full next week can't cover a cash need today.
+Suppose the stock settles at \$60 and the borrower defaults. The \$90 put pays the full \$30 per token, or \$3,000. At auction, nobody buys until the price falls to \$48 per token. Selling all 100 tokens brings in \$4,800. The lender recovers \$7,800 of the \$8,500 lent. That's a **\$700 principal loss**. The lender also misses out on \$16.30 in interest.
 
-In the prototype design, the put is bought and settled outside the lending contracts. The contracts rely on signed reports about those events. A signature tells you who vouched for the trade. The lender still needs the hedge to exist and the cash to arrive. When bids disappear and hedge settlement slows in the same selloff, those risks compound.
+How does the lender lose money when the put pays in full? The put covers the drop from \$90 to \$60. Selling \$12 below the settlement price costs \$1,200 across 100 tokens. The gap between the \$9,000 floor value and the \$8,500 principal absorbs only \$500 of that.
+
+Timing matters too. In the prototype, the put is bought and settled outside the lending contracts. Signed reports tell you who vouched for the trade and the settlement price. The lending market records settlement only when the hedge treasury delivers the full payoff due. Even a put that pays in full next week can't cover a cash need today.
 
 ## The bet
 
