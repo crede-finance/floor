@@ -39,6 +39,21 @@ class FinalityReplay(unittest.TestCase):
         self.assertEqual(report["dropped_heights"], 1)
         self.assertEqual(report["completed_heights"], 0)
 
+    def test_gap_at_end_drops_pending_without_inventing_a_duration(self):
+        conflict = {"latest_hash": "B", "finalized_hash": "A"}
+        rows = [tick(0, 3, 0, 1), tick(5, 4, 5, 1),
+                tick(35, 5, 35, 5, True) | conflict,
+                tick(40, 6, 40, 6, True) | conflict]
+        report = replay(rows, [120], budget=67)
+        self.assertEqual(report["failed_samples"], 2)
+        self.assertEqual(report["gaps"], 1)
+        self.assertEqual(report["gap_seconds"], 0)
+        self.assertEqual(report["longest_unfinished_seconds"], 5)
+        self.assertEqual(report["dropped_heights"], 2)
+        self.assertEqual(report["unfinished_heights"], 0)
+        self.assertEqual(report["completed_heights"], 0)
+        self.assertEqual(report["fit_by_timeout_seconds"], {120: 0})
+
     def test_batch_and_boundary(self):
         rows = [tick(0, 3, 0, 1), tick(5, 4, 5, 2), tick(10, 5, 10, 4)]
         report = replay(rows, [77, 78], budget=67)

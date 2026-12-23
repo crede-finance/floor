@@ -19,12 +19,20 @@ def replay(rows, windows, budget):
     dropped = errors = gaps = 0
     gap_seconds = unfinished = 0
     previous = highest = funding_clock = None
-    gap_pending = False
+    gap_start = None
 
     def oldest_wait():
         return max((funding_clock - start for start, _ in pending.values()), default=0)
 
     for row in rows:
+        # A gap ends the observed waits even if no valid sample follows.
+        # Only a later valid pair can establish its duration.
+        if row.get("gap_detected") == "true" and previous is not None and gap_start is None:
+            gap_start = previous
+            gaps += 1
+            unfinished = max(unfinished, oldest_wait())
+            dropped += len(pending)
+            pending.clear()
         if row["status"] != "ok":
             errors += 1
             continue
@@ -34,24 +42,18 @@ def replay(rows, windows, budget):
         final_hash = row.get("finalized_hash")
         head_hash = row.get("latest_hash")
         final_time = int(row["finalized_time"]) if row.get("finalized_time") else None
-        gap_pending |= row["gap_detected"] == "true"
         if previous is not None and sampled < previous:
             raise ValueError("samples must be in time order")
         # Older samplers could report contradictory heads as a successful pair.
-        # Honor a gap on a discarded row before resuming the pending-height scan.
         older_head = height < finalized or (final_time is not None and stamp < final_time)
         hash_conflict = head_hash and final_hash and head_hash != final_hash
         time_conflict = final_time is not None and stamp != final_time
         if older_head or (height == finalized and (hash_conflict or time_conflict)):
             errors += 1
             continue
-        if gap_pending and previous is not None:
-            gaps += 1
-            gap_seconds += sampled - previous
-            unfinished = max(unfinished, oldest_wait())
-            dropped += len(pending)
-            pending.clear()
-        gap_pending = False
+        if gap_start is not None:
+            gap_seconds += sampled - gap_start
+            gap_start = None
         previous = sampled
         funding_clock = max(sampled, stamp)
         completed = []
