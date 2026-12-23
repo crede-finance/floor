@@ -51,13 +51,15 @@ test-invariant: ## Run only test/invariant
 gas: ## Gas report across the test suite
 	forge test --gas-report
 
-# A filtered test build can produce different optimized bytecode. Measure
-# the same clean, full test suite for both baseline generation and comparison.
-snapshot: ## Write .gas-snapshot
+# A cached partial build can change optimized bytecode. Rebuild the full
+# project for both the report and the comparison.
+snapshot: ## Write the full default-profile gas report to .gas-snapshot
 	FOUNDRY_PROFILE=default forge snapshot --force
 
-snapshot-check: ## Compare the clean default-profile suite with .gas-snapshot
-	FOUNDRY_PROFILE=default forge snapshot --force --check
+# Fuzz medians vary across runners even with a fixed seed. Compare gas
+# exactly for zero-argument tests. test-ci runs all fuzz and invariant cases.
+snapshot-check: ## Compare fixed-input gas usage with .gas-snapshot
+	FOUNDRY_PROFILE=default forge snapshot --force --match-test '^test.*\(\)$$' --check
 
 coverage: ## Line coverage summary (lcov.info is gitignored)
 	forge coverage --report summary --report lcov
