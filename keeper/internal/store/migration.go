@@ -17,6 +17,9 @@ var scopedStateBuckets = []string{
 // RequestCursorBucket stores the next height to scan.
 const RequestCursorBucket = "request-cursors"
 
+// RequestScanStartBucket stores the inclusive lower edge of continuous scan coverage.
+const RequestScanStartBucket = "request-scan-starts"
+
 // RequestCheckpointBucket stores the hash and height of verified scan history.
 const RequestCheckpointBucket = "request-checkpoints"
 
@@ -27,7 +30,7 @@ const RequestReconciliationCursorBucket = "request-reconciliation-cursors"
 const FundedPurchaseUpgradeBucket = "funded-purchase-upgrades"
 
 var scopeCursorBuckets = []string{
-	RequestCursorBucket, "request-work-cursors", RequestCheckpointBucket, RequestReconciliationCursorBucket,
+	RequestCursorBucket, RequestScanStartBucket, "request-work-cursors", RequestCheckpointBucket, RequestReconciliationCursorBucket,
 	FundedPurchaseUpgradeBucket,
 }
 
@@ -108,7 +111,7 @@ func (s Store) MigrateScope(ctx context.Context, legacy, current string, rebuild
 				if b.Get([]byte(current)) != nil {
 					return errors.New("legacy and current deployment both have request cursors")
 				}
-				if !rebuildIndex || name != RequestCursorBucket {
+				if !rebuildIndex || (name != RequestCursorBucket && name != RequestScanStartBucket) {
 					if err := b.Put([]byte(current), value); err != nil {
 						return fmt.Errorf("move %s cursor: %w", name, err)
 					}

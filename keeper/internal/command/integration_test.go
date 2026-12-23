@@ -1582,11 +1582,25 @@ func TestAnvilWaitsForUnjournaledPredecessorFinality(t *testing.T) {
 	if err != nil || finalized.Number.Cmp(receipt.BlockNumber) >= 0 {
 		t.Fatalf("fixture predecessor already finalized: %v", err)
 	}
+	included, err := f.client.Head(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.client.CheckFundingSender(f.ctx, included); !errors.Is(err, chain.ErrTxPending) {
+		t.Fatalf("funding sender accepted an unfinalized external predecessor: %v", err)
+	}
 	next := bindings.IMarketViewMark{Price: priceUnits(90), CoreTimestamp: head.Time + 1}
 	if err := f.client.PostMark(f.ctx, f.relay, next); !errors.Is(err, chain.ErrTxPending) {
 		t.Fatalf("signed a successor of an unfinalized external nonce: %v", err)
 	}
 	f.mine(t, 5)
+	ready, err := f.client.Head(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.client.CheckFundingSender(f.ctx, ready); err != nil {
+		t.Fatalf("funding sender stayed blocked: %v", err)
+	}
 	if err := f.client.PostMark(f.ctx, f.relay, next); err != nil {
 		t.Fatalf("finalized external predecessor still blocks signing: %v", err)
 	}

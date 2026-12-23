@@ -202,6 +202,23 @@ func (c *Client) Finalized(ctx context.Context) (*types.Header, error) {
 	return c.header(ctx, big.NewInt(int64(rpc.FinalizedBlockNumber)))
 }
 
+// ErrInconsistentHeads signals that the two RPC views cannot be used together.
+var ErrInconsistentHeads = errors.New("inconsistent RPC heads")
+
+// CheckHeadPair verifies that the latest and finalized RPC observations can
+// coexist. Different blocks can share a second, but a finalized height has
+// only one canonical hash. This does not prove ancestry across a height gap.
+func CheckHeadPair(latest, finalized *types.Header) error {
+	order := latest.Number.Cmp(finalized.Number)
+	if order == 0 && latest.Hash() != finalized.Hash() {
+		return fmt.Errorf("%w: latest and finalized hashes disagree at block %s", ErrInconsistentHeads, latest.Number)
+	}
+	if order < 0 || latest.Time < finalized.Time {
+		return fmt.Errorf("%w: latest head is older than its finalized head", ErrInconsistentHeads)
+	}
+	return nil
+}
+
 // FinalityWindow compares the market's current request timeout with the RPC's observed finality lag in seconds.
 func (c *Client) FinalityWindow(ctx context.Context) (lag, window uint64, err error) {
 	finalized, err := c.Finalized(ctx)
@@ -212,8 +229,8 @@ func (c *Client) FinalityWindow(ctx context.Context) (lag, window uint64, err er
 	if err != nil {
 		return 0, 0, err
 	}
-	if head.Number.Cmp(finalized.Number) < 0 || head.Time < finalized.Time {
-		return 0, 0, errors.New("RPC latest head is older than its finalized head")
+	if err := CheckHeadPair(head, finalized); err != nil {
+		return 0, 0, err
 	}
 	params, err := read(ctx, c, c.marketBound, head, c.marketABI.PackParams(), c.marketABI.UnpackParams)
 	if err != nil {

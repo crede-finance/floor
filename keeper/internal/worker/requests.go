@@ -28,6 +28,19 @@ type MarketReader interface {
 	Funded(context.Context, chain.RequestEvent, *types.Header, uint64) (*bindings.FloorMarketLoanFunded, error)
 }
 
+// checkedHead keeps actions based on current state consistent with the
+// finalized observation used to identify the work.
+func checkedHead(ctx context.Context, market MarketReader, finalized *types.Header) (*types.Header, error) {
+	head, err := market.Head(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("read latest block: %w", err)
+	}
+	if err := chain.CheckHeadPair(head, finalized); err != nil {
+		return nil, fmt.Errorf("verify latest block: %w", err)
+	}
+	return head, nil
+}
+
 // Requests holds the persistent scan cursor and request records for one deployment.
 type Requests struct {
 	Store      store.Store
@@ -63,6 +76,8 @@ func (r Requests) complete(ctx context.Context, kind workKind, event chain.Reque
 }
 
 type scanPosition struct {
+	first         uint64
+	hasFirst      bool
 	next          uint64
 	hasCursor     bool
 	checkpoint    chain.RequestCheckpoint
@@ -76,6 +91,10 @@ func (r Requests) position(tx store.Tx) (scanPosition, error) {
 	p.hasCursor, err = tx.Get(store.RequestCursorBucket, r.Scope, &p.next)
 	if err != nil {
 		return p, fmt.Errorf("read request scan cursor: %w", err)
+	}
+	p.hasFirst, err = tx.Get(store.RequestScanStartBucket, r.Scope, &p.first)
+	if err != nil {
+		return p, fmt.Errorf("%w: read request scan start: %w", chain.ErrRequestHistory, err)
 	}
 	p.hasCheckpoint, err = tx.Get(store.RequestCheckpointBucket, r.Scope, &p.checkpoint)
 	if err != nil {
@@ -102,19 +121,32 @@ func (r Requests) index(ctx context.Context, market MarketReader, head *types.He
 		}); err != nil {
 			return fmt.Errorf("read request scan position: %w", err)
 		}
-		next := r.Deployment
+		// Old cursors prove no lower bound. Replay once from the configured
+		// start, keeping the high checkpoint pinned throughout the repair.
+		first, next := r.Deployment, r.Deployment
 		if saved.hasCheckpoint {
 			if err := saved.checkpoint.Verify(ctx, market); err != nil {
 				return fmt.Errorf("resume finalized request scan: %w", err)
 			}
-			if saved.hasCursor {
+			if saved.hasCursor && saved.hasFirst {
+				first = saved.first
 				next = min(saved.next, saved.checkpoint.Block+1)
 			}
 		}
-		if next > tip.Block {
+		from, end := next, min(next+chain.ScanBlocks-1, tip.Block)
+		if r.Deployment < first {
+			// Prepend one adjacent page without losing the forward cursor.
+			end = first - 1
+			if end > tip.Block {
+				break
+			}
+			from = end - min(end-r.Deployment, chain.ScanBlocks-1)
+			first = from
+		} else if next > tip.Block {
 			break
+		} else {
+			next = end + 1
 		}
-		end := min(next+chain.ScanBlocks-1, tip.Block)
 		scanned := tip
 		if end < tip.Block {
 			hash, err := market.BlockHash(ctx, end)
@@ -123,7 +155,7 @@ func (r Requests) index(ctx context.Context, market MarketReader, head *types.He
 			}
 			scanned = chain.RequestCheckpoint{Block: end, Hash: hash}
 		}
-		events, err := market.Requests(ctx, next, end)
+		events, err := market.Requests(ctx, from, end)
 		if err != nil {
 			return fmt.Errorf("scan finalized requests: %w", err)
 		}
@@ -174,7 +206,12 @@ func (r Requests) index(ctx context.Context, market MarketReader, head *types.He
 					return fmt.Errorf("save finalized scan checkpoint: %w", err)
 				}
 			}
-			return tx.Put(store.RequestCursorBucket, r.Scope, end+1)
+			if !saved.hasFirst || saved.first != first {
+				if err := tx.Put(store.RequestScanStartBucket, r.Scope, first); err != nil {
+					return fmt.Errorf("save request scan start: %w", err)
+				}
+			}
+			return tx.Put(store.RequestCursorBucket, r.Scope, next)
 		}); err != nil {
 			return fmt.Errorf("persist finalized request index: %w", err)
 		}
@@ -192,6 +229,20 @@ func (r Requests) indexRequest(tx store.Tx, event chain.RequestEvent) error {
 	if found {
 		if !sameRequestOrigin(prior, event) {
 			return fmt.Errorf("%w: request %s has a different indexed origin", chain.ErrRequestHistory, event.ID)
+		}
+		// A restored legacy audit can precede a newer reconciliation cursor.
+		// Rewind only for absent enrollment evidence. Reconciliation checks
+		// finalized state and purchases before recreating any missing work.
+		if !tx.Has(r.enrollmentBucket(), key) {
+			var after string
+			if _, err := tx.Get(store.RequestReconciliationCursorBucket, r.Scope, &after); err != nil {
+				return fmt.Errorf("read request reconciliation cursor: %w", err)
+			}
+			if key <= after {
+				if err := tx.Delete(store.RequestReconciliationCursorBucket, r.Scope); err != nil {
+					return fmt.Errorf("rewind request reconciliation: %w", err)
+				}
+			}
 		}
 		return nil
 	}

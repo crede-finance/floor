@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 )
@@ -49,9 +50,13 @@ func (c *Client) replace(ctx context.Context, head *types.Header, key *ecdsa.Pri
 	if !valid {
 		// Consume the same nonce with a zero-value self-transfer when the action is obsolete.
 		self := addressOf(key)
-		to, gas, value, data, list = &self, 21_000, new(big.Int), nil, nil
-	}
-	if valid {
+		to, value, data, list = &self, new(big.Int), nil, nil
+		estimate, err := c.estimateRecoveryGas(ctx, head, ethereum.CallMsg{From: self, To: to, Value: value})
+		if err != nil {
+			return nil, err
+		}
+		gas = bufferedGas(estimate, head.GasLimit)
+	} else {
 		gas = max(gas, bufferedGas(requiredGas, head.GasLimit))
 	}
 	remaining := new(big.Int).Sub(balance, value)

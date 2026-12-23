@@ -150,6 +150,20 @@ type settlementMarket struct {
 	lastPayoff     *big.Int
 }
 
+type changingHeadMarket struct {
+	*settlementMarket
+	calls, conflictAt int
+}
+
+func (m *changingHeadMarket) Head(context.Context) (*types.Header, error) {
+	m.calls++
+	head := types.CopyHeader(m.head)
+	if m.calls == m.conflictAt {
+		head.Extra = []byte{1}
+	}
+	return head, nil
+}
+
 func (m *settlementMarket) Funded(context.Context, chain.RequestEvent, *types.Header, uint64) (*bindings.FloorMarketLoanFunded, error) {
 	return m.funded, nil
 }
@@ -292,6 +306,21 @@ func TestSettleAuctionsResolutionAndLateSettlement(t *testing.T) {
 			Logger:       h.Logger,
 		}
 		return s, market, m, event
+	}
+
+	for _, conflictAt := range []int{1, 2} {
+		t.Run("conflicting heads defer both settlement and auction", func(t *testing.T) {
+			t.Parallel()
+			s, market, m, event := newFixture(t, bindings.IFloorMarketLoan{Status: chain.LoanActive}, deadline+1, nil)
+			m.finalized = types.CopyHeader(m.head)
+			s.Chain = &changingHeadMarket{settlementMarket: market, conflictAt: conflictAt}
+			if err := s.handle(t.Context(), m.finalized, event); !errors.Is(err, chain.ErrInconsistentHeads) || market.submissions != 0 || market.auctions != 0 {
+				t.Fatalf("conflict on read %d: settlements=%d auctions=%d err=%v", conflictAt, market.submissions, market.auctions, err)
+			}
+			if err := s.handle(t.Context(), m.finalized, event); err != nil || market.submissions != 1 || market.auctions != 1 {
+				t.Fatalf("consistent heads: settlements=%d auctions=%d err=%v", market.submissions, market.auctions, err)
+			}
+		})
 	}
 
 	t.Run("settled active loan at exact grace boundary does not start auction", func(t *testing.T) {

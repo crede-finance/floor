@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/crede-finance/floor/keeper/internal/store"
 )
@@ -23,29 +25,100 @@ type deploymentAnchor struct {
 }
 
 func (c *Client) bindDeployment(ctx context.Context, head *types.Header) error {
-	block, err := read(ctx, c, c.marketBound, head, c.marketABI.PackDeploymentBlock(), c.marketABI.UnpackDeploymentBlock)
+	reported, err := read(ctx, c, c.marketBound, head, c.marketABI.PackDeploymentBlock(), c.marketABI.UnpackDeploymentBlock)
 	if err != nil {
 		// Earlier non-upgradeable Floor markets had no creation-height getter.
-		// A successful history search can still establish their creation block.
 		if _, reverted := revertData(err); !reverted && !strings.Contains(err.Error(), "execution reverted") {
 			return fmt.Errorf("read market creation height: %w", err)
 		}
-		block, err = c.legacyCreationBlock(ctx, head.Number.Uint64())
-		if err != nil {
-			return err
-		}
+		reported = nil
 	}
-	if !block.IsUint64() || block.Cmp(head.Number) > 0 {
-		return errors.New("invalid market creation height")
-	}
-	header, err := c.header(ctx, block)
+	anchor, err := c.creationAnchor(ctx, head.Number.Uint64(), reported)
 	if err != nil {
-		return fmt.Errorf("read market creation block: %w", err)
+		return err
 	}
-	c.anchor = deploymentAnchor{Block: block.Uint64(), Hash: header.Hash()}
+	c.anchor = anchor
 	c.Scope = c.scopePrefix() + c.genesis.Hex() + "/" + c.anchor.Hash.Hex()
 	c.Deployment = max(c.Deployment, c.anchor.Block)
 	return nil
+}
+
+// Solidity block.number is only a hint. Bind the journal to the RPC block
+// containing this market's constructor event and its successful receipt.
+func (c *Client) creationAnchor(ctx context.Context, tip uint64, reported *big.Int) (deploymentAnchor, error) {
+	if reported != nil && reported.IsUint64() && reported.Uint64() <= tip {
+		anchor, found, err := c.creationAt(ctx, c.Market, reported.Uint64())
+		if err != nil || found {
+			return anchor, err
+		}
+		// An older keeper may already have written under the incorrect hash.
+		// Never silently fork that database into a new purchase namespace.
+		old := c.scopePrefix() + c.genesis.Hex() + "/" + anchor.Hash.Hex()
+		if _, exists, err := store.Read[deploymentAnchor](ctx, c.store, deploymentBucket, old); err != nil {
+			return deploymentAnchor{}, fmt.Errorf("check previous deployment identity: %w", err)
+		} else if exists {
+			return deploymentAnchor{}, fmt.Errorf("saved deployment %s has no creation receipt; reconcile before restarting", old)
+		}
+	}
+	// The scan start often comes directly from a deployment receipt. Check
+	// it before requiring historical state from an archive node.
+	if c.Deployment != 0 && c.Deployment <= tip {
+		anchor, found, err := c.creationAt(ctx, c.Market, c.Deployment)
+		if err != nil || found {
+			return anchor, err
+		}
+	}
+	block, err := c.legacyCreationBlock(ctx, tip)
+	if err != nil {
+		return deploymentAnchor{}, err
+	}
+	anchor, found, err := c.creationAt(ctx, c.Market, block.Uint64())
+	if err != nil {
+		return deploymentAnchor{}, err
+	}
+	if !found {
+		return deploymentAnchor{}, errors.New("cannot establish the market creation receipt")
+	}
+	return anchor, nil
+}
+
+func (c *Client) creationAt(ctx context.Context, market common.Address, block uint64) (deploymentAnchor, bool, error) {
+	header, err := c.header(ctx, new(big.Int).SetUint64(block))
+	if err != nil {
+		return deploymentAnchor{}, false, fmt.Errorf("read market creation block: %w", err)
+	}
+	anchor := deploymentAnchor{Block: block, Hash: header.Hash()}
+	// Ownable emits a transfer from address(0) only at construction.
+	topic := crypto.Keccak256Hash([]byte("OwnershipTransferred(address,address)"))
+	logs, err := c.filter(ctx, market, block, block, []common.Hash{topic}, []common.Hash{{}})
+	if err != nil {
+		return anchor, false, fmt.Errorf("find market creation event: %w", err)
+	}
+	if len(logs) == 0 {
+		return anchor, false, nil
+	}
+	log := logs[0]
+	if len(logs) != 1 || log.Removed || log.Address != market || log.BlockNumber != block || log.BlockHash != anchor.Hash ||
+		len(log.Topics) != 3 || log.Topics[0] != topic || log.Topics[1] != (common.Hash{}) || log.Topics[2] == (common.Hash{}) {
+		return anchor, false, errors.New("invalid or conflicting market creation event")
+	}
+	call, cancel := c.bounded(ctx)
+	defer cancel()
+	receipt, err := c.RPC.TransactionReceipt(call, log.TxHash)
+	if err != nil {
+		return anchor, false, fmt.Errorf("read market creation receipt: %w", err)
+	}
+	if receipt.Status != types.ReceiptStatusSuccessful || receipt.TxHash != log.TxHash ||
+		receipt.BlockNumber == nil || receipt.BlockNumber.Cmp(header.Number) != 0 || receipt.BlockHash != anchor.Hash {
+		return anchor, false, errors.New("market creation receipt disagrees with canonical block")
+	}
+	// A factory transaction may create the market internally.
+	for _, entry := range receipt.Logs {
+		if entry != nil && entry.Address == market && entry.Index == log.Index && slices.Equal(entry.Topics, log.Topics) {
+			return anchor, true, nil
+		}
+	}
+	return anchor, false, errors.New("market creation event missing from receipt")
 }
 
 func (c *Client) legacyCreationBlock(ctx context.Context, high uint64) (*big.Int, error) {

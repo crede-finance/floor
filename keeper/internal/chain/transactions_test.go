@@ -116,3 +116,56 @@ func (r *preparationRPC) SendRawTransaction(raw hexutil.Bytes) (common.Hash, err
 	r.sent <- &tx
 	return tx.Hash(), nil
 }
+
+type cancellationRPC struct {
+	sender common.Address
+}
+
+func (r cancellationRPC) EstimateGas(msg struct {
+	From  common.Address
+	To    common.Address
+	Value *hexutil.Big
+	Input hexutil.Bytes
+}, block rpc.BlockNumber) (hexutil.Uint64, error) {
+	if block != 7 || msg.From != r.sender || msg.To != r.sender || msg.Value == nil || msg.Value.ToInt().Sign() != 0 || len(msg.Input) != 0 {
+		return 0, errors.New("expected a zero-value self-transfer at the pinned block")
+	}
+	return 27_500, nil
+}
+func (cancellationRPC) MaxPriorityFeePerGas() *hexutil.Big { return (*hexutil.Big)(big.NewInt(1)) }
+
+func TestCancellationEstimatesGasForReplacementAndReplay(t *testing.T) {
+	t.Parallel()
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := addressOf(key)
+	server := rpc.NewServer()
+	defer server.Stop()
+	if err := server.RegisterName("eth", cancellationRPC{sender}); err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{RPC: ethclient.NewClient(rpc.DialInProc(server)), ChainID: big.NewInt(31337), timeout: time.Second}
+	defer c.RPC.Close()
+	head := &types.Header{Number: big.NewInt(7), BaseFee: big.NewInt(100), GasLimit: 30_000_000}
+	to := common.Address{1}
+	action := types.NewTx(&types.DynamicFeeTx{ChainID: c.ChainID, To: &to, Data: []byte{1}, Nonce: 4, Gas: 80_000, GasTipCap: big.NewInt(2), GasFeeCap: big.NewInt(200)})
+	replace := func(balance int64) (*types.Transaction, error) {
+		return c.replace(t.Context(), head, key, action, feesOf(action), big.NewInt(balance), nil, false, 0)
+	}
+	signed, err := replace(10_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isCancellation(signed, sender) || signed.Nonce() != action.Nonce() || signed.Gas() != 33_000 {
+		t.Fatalf("replacement nonce=%d, gas=%d", signed.Nonce(), signed.Gas())
+	}
+	if _, err := replace(3_299_999); err == nil {
+		t.Fatal("balance cannot cover the buffered gas at the base fee")
+	}
+	legacy := types.NewTx(&types.LegacyTx{To: &sender, Gas: 21_000})
+	if gas, err := c.replayGas(t.Context(), head, sender, legacy); err != nil || gas != 27_500 {
+		t.Fatalf("estimated %d gas for old cancellation: %v", gas, err)
+	}
+}

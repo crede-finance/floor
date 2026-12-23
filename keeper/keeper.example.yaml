@@ -1,7 +1,7 @@
 rpc_url: http://127.0.0.1:8545
 chain_id: 31337
 market: ""
-deployment_block: 0 # Initial event scan height; the market supplies the creation anchor.
+deployment_block: 0 # Use the RPC creation receipt height. Zero scans from verified creation.
 state_path: floor.bolt
 allow_testnet: false
 

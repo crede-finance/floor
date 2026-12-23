@@ -138,36 +138,13 @@ func (c *Client) sendAction(ctx context.Context, key *ecdsa.PrivateKey, target c
 	if err != nil {
 		return err
 	}
-	nonce, err := c.nonceAt(ctx, opts.From, head)
+	nonce, confirmedNonce, err := c.availableNonce(ctx, opts.From, head)
 	if err != nil {
 		return err
 	}
 	archive := archiveBucket(slot)
-	var firstJournaled uint64
-	if err := c.store.View(ctx, func(tx store.Tx) error {
-		if tx.Has(txBucket, slot) || tx.LastKey(archive) >= nonceKey(nonce) {
-			return ErrTxPending
-		}
-		var err error
-		firstJournaled, err = firstJournaledNonce(tx, archive, nonce)
-		return err
-	}); err != nil {
-		return fmt.Errorf("check transaction predecessors: %w", err)
-	}
-	confirmedNonce, err := c.checkPredecessors(ctx, opts.From, nonce, firstJournaled, head)
-	if err != nil {
-		return err
-	}
-
 	rpcCtx, cancel := c.bounded(ctx)
 	defer cancel()
-	pendingNonce, err := c.RPC.PendingNonceAt(rpcCtx, opts.From)
-	if err != nil {
-		return fmt.Errorf("read pending sender nonce: %w", err)
-	}
-	if pendingNonce != nonce {
-		return ErrTxPending
-	}
 	opts.Nonce = new(big.Int).SetUint64(nonce)
 	opts.Context = rpcCtx
 	opts.NoSend = true
@@ -212,6 +189,51 @@ func (c *Client) sendAction(ctx context.Context, key *ecdsa.PrivateKey, target c
 	return c.broadcast(ctx, signed)
 }
 
+// CheckFundingSender screens out known nonce contention before opening a
+// position. It cannot reserve the nonce. sendAction rechecks before signing.
+func (c *Client) CheckFundingSender(ctx context.Context, head *types.Header) error {
+	if c.txKey == nil {
+		return errors.New("funding transaction key is unavailable")
+	}
+	_, _, err := c.availableNonce(ctx, c.Sender, head)
+	return err
+}
+
+func (c *Client) availableNonce(ctx context.Context, sender common.Address, head *types.Header) (uint64, uint64, error) {
+	slot := c.txSlot(sender)
+	nonce, err := c.nonceAt(ctx, sender, head)
+	if err != nil {
+		return 0, 0, err
+	}
+	archive := archiveBucket(slot)
+	var firstJournaled uint64
+	if err := c.store.View(ctx, func(tx store.Tx) error {
+		if tx.Has(txBucket, slot) || tx.LastKey(archive) >= nonceKey(nonce) {
+			return ErrTxPending
+		}
+		var err error
+		firstJournaled, err = firstJournaledNonce(tx, archive, nonce)
+		return err
+	}); err != nil {
+		return 0, 0, fmt.Errorf("check transaction predecessors: %w", err)
+	}
+	confirmedNonce, err := c.checkPredecessors(ctx, sender, nonce, firstJournaled, head)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	rpcCtx, cancel := c.bounded(ctx)
+	defer cancel()
+	pendingNonce, err := c.RPC.PendingNonceAt(rpcCtx, sender)
+	if err != nil {
+		return 0, 0, fmt.Errorf("read pending sender nonce: %w", err)
+	}
+	if pendingNonce != nonce {
+		return 0, 0, ErrTxPending
+	}
+	return nonce, confirmedNonce, nil
+}
+
 type bufferedEstimator struct {
 	*ethclient.Client
 	gasLimit uint64
@@ -226,7 +248,8 @@ func (b bufferedEstimator) EstimateGas(ctx context.Context, msg ethereum.CallMsg
 }
 
 func bufferedGas(estimate, blockLimit uint64) uint64 {
-	// Round the 20% buffer up, then cap the buffer at the block gas limit.
+	// Round the 20% buffer up. The header limit caps padding only. On Nitro
+	// that field can exceed the chain's actual per-block execution capacity.
 	if estimate >= blockLimit {
 		return estimate
 	}
@@ -266,6 +289,9 @@ func (c *Client) checkPredecessors(ctx context.Context, sender common.Address, n
 	}
 	if finalized.Number.Cmp(head.Number) > 0 {
 		return 0, ErrTxPending
+	}
+	if err := CheckHeadPair(head, finalized); err != nil {
+		return 0, err
 	}
 	first, err := c.nonceAt(ctx, sender, finalized)
 	if err != nil {
@@ -352,7 +378,10 @@ func (c *Client) resume(ctx context.Context, key *ecdsa.PrivateKey) error {
 	}
 	var pruneErr error
 	if lastArchived != "" {
-		pruneErr = c.pruneFinalized(ctx, slot, from, nonce)
+		pruneErr = c.pruneFinalized(ctx, slot, from, head, nonce)
+		if errors.Is(pruneErr, ErrInconsistentHeads) {
+			return pruneErr
+		}
 	}
 	if hasActive {
 		signed, err := active.decode()
@@ -401,6 +430,13 @@ func (c *Client) quarantineIfOrphaned(ctx context.Context, head *types.Header, l
 			return false, err
 		}
 		if header.Hash() == anchor.Hash {
+			if entry.Scope != c.Scope {
+				// A shared sender may have old entries for another market.
+				origin, found, err := c.creationAt(ctx, common.HexToAddress(parts[1]), anchor.Block)
+				if err != nil || !found || origin != anchor {
+					return false, errors.Join(fmt.Errorf("%w: unverified journal deployment %s", ErrRequestHistory, entry.Scope), err)
+				}
+			}
 			if err := VerifyRequestHistory(ctx, c.store, entry.Scope, c); err != nil {
 				return false, fmt.Errorf("verify journal origin %s: %w", entry.Scope, err)
 			}
@@ -434,10 +470,13 @@ func (c *Client) nonceAt(ctx context.Context, from common.Address, head *types.H
 	return nonce, nil
 }
 
-func (c *Client) pruneFinalized(ctx context.Context, slot string, from common.Address, latestNonce uint64) error {
+func (c *Client) pruneFinalized(ctx context.Context, slot string, from common.Address, latest *types.Header, latestNonce uint64) error {
 	head, err := c.Finalized(ctx)
 	if err != nil {
 		return fmt.Errorf("read finality for keeper journal: %w", err)
+	}
+	if err := CheckHeadPair(latest, head); err != nil {
+		return err
 	}
 	nonce, err := c.nonceAt(ctx, from, head)
 	if err != nil {
@@ -732,14 +771,15 @@ func (c *Client) replayStillValid(ctx context.Context, head *types.Header, sende
 }
 
 func (c *Client) replayGas(ctx context.Context, head *types.Header, sender common.Address, signed *types.Transaction) (uint64, error) {
-	if isCancellation(signed, sender) {
-		return 21_000, nil
-	}
+	return c.estimateRecoveryGas(ctx, head, ethereum.CallMsg{
+		From: sender, To: signed.To(), Value: signed.Value(), Data: signed.Data(), AccessList: signed.AccessList(),
+	})
+}
+
+func (c *Client) estimateRecoveryGas(ctx context.Context, head *types.Header, msg ethereum.CallMsg) (uint64, error) {
 	call, cancel := c.bounded(ctx)
 	defer cancel()
-	gas, err := c.RPC.EstimateGasAtBlock(call, ethereum.CallMsg{
-		From: sender, To: signed.To(), Value: signed.Value(), Data: signed.Data(), AccessList: signed.AccessList(),
-	}, head.Number)
+	gas, err := c.RPC.EstimateGasAtBlock(call, msg, head.Number)
 	if err != nil {
 		return 0, fmt.Errorf("estimate gas for journaled action at block %s: %w", head.Number, err)
 	}

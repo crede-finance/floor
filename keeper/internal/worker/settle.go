@@ -55,7 +55,7 @@ func (s Settle) handle(ctx context.Context, finalized *types.Header, event chain
 		}
 		return nil
 	}
-	head, err := s.Chain.Head(ctx)
+	head, err := checkedHead(ctx, s.Chain, finalized)
 	if err != nil {
 		return fmt.Errorf("read chain head for settlement: %w", err)
 	}
@@ -76,6 +76,10 @@ func (s Settle) handle(ctx context.Context, finalized *types.Header, event chain
 		}
 	} else if head.Time >= request.Expiry {
 		settlementErr = s.settle(ctx, finalized, event, request)
+		// A conflicting refresh invalidates the earlier head for auction actions too.
+		if errors.Is(settlementErr, chain.ErrInconsistentHeads) {
+			return settlementErr
+		}
 	}
 	// Keeper outages and failed settlements cannot hold an eligible auction or resolution open.
 	switch {
@@ -144,7 +148,7 @@ func (s Settle) settle(ctx context.Context, finalized *types.Header, event chain
 	if err != nil {
 		return err
 	}
-	head, err := s.Chain.Head(ctx)
+	head, err := checkedHead(ctx, s.Chain, finalized)
 	if err != nil {
 		return fmt.Errorf("refresh chain head after settlement scan: %w", err)
 	}

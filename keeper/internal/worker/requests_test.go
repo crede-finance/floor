@@ -42,7 +42,7 @@ func TestRequestPassCatchesUpAcrossIndexAndWorkPages(t *testing.T) {
 	}
 }
 
-func TestEarlierScanEnqueuesNewLowerIDsAndPreservesCompletedWork(t *testing.T) {
+func TestMigratedScanEnqueuesNewLowerIDsAndPreservesCompletedWork(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	r := Requests{Store: store.New(filepath.Join(t.TempDir(), "floor.bolt")), Scope: "legacy", Deployment: 4}
@@ -246,4 +246,109 @@ func (r *requestPageReader) Requests(_ context.Context, from, through uint64) ([
 		events = append(events, chain.RequestEvent{ID: new(big.Int).SetUint64(block), BlockNumber: block})
 	}
 	return events, nil
+}
+
+func TestCorrectedScanStartSurvivesInterruptedBackfill(t *testing.T) {
+	t.Parallel()
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "floor.bolt")
+			ctx := t.Context()
+			const first = chain.ScanBlocks + 5
+			r := Requests{Store: store.New(path), Scope: "unchanged", Deployment: first}
+			head := &types.Header{Number: big.NewInt(first + 1)}
+			reader := &requestPageReader{HedgeChain: &hedgeMarket{finalized: head}}
+			if err := r.index(ctx, reader, head); err != nil {
+				t.Fatal(err)
+			}
+			completed := chain.RequestEvent{ID: big.NewInt(first)}
+			if err := r.complete(ctx, hedgeWork, completed); err != nil {
+				t.Fatal(err)
+			}
+			if legacy {
+				if err := r.Store.Update(ctx, func(tx store.Tx) error {
+					return tx.Delete(store.RequestScanStartBucket, r.Scope)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.Deployment = 1
+			interrupted := &interruptScan{requestPageReader: reader}
+			if err := r.index(ctx, interrupted, head); err == nil || interrupted.calls != 2 {
+				t.Fatalf("missed earlier pages: calls=%d err=%v", interrupted.calls, err)
+			}
+			// A second worker finishes the repair before the original restarts.
+			restarted := Requests{Store: store.New(path), Scope: r.Scope, Deployment: 1}
+			if err := restarted.index(ctx, reader, head); err != nil {
+				t.Fatal(err)
+			}
+			pages := reader.pages
+			if err := r.index(ctx, reader, head); err != nil || reader.pages != pages {
+				t.Fatalf("replayed completed pages: %d -> %d, %v", pages, reader.pages, err)
+			}
+			for kind, want := range map[workKind]int{hedgeWork: first, settleWork: first + 1} {
+				work, err := store.Each[chain.RequestEvent](ctx, r.Store, r.workBucket(kind))
+				if err != nil || len(work) != want || work[0].ID.Int64() != 1 {
+					t.Fatalf("%s queue length %d, want %d: %v", kind, len(work), want, err)
+				}
+				for _, event := range work {
+					if kind == hedgeWork && event.ID.Cmp(completed.ID) == 0 {
+						t.Fatal("backfill reopened completed purchase")
+					}
+				}
+			}
+		})
+	}
+}
+
+type interruptScan struct {
+	*requestPageReader
+	calls int
+}
+
+func (r *interruptScan) Requests(ctx context.Context, from, through uint64) ([]chain.RequestEvent, error) {
+	r.calls++
+	if r.calls == 2 {
+		return nil, errors.New("RPC unavailable")
+	}
+	return r.requestPageReader.Requests(ctx, from, through)
+}
+
+func TestReplayRediscoversUnmarkedRequestBelowReconciliationCursor(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h, market, _, event, _ := hedgeFixture(t)
+	market.events = []chain.RequestEvent{event}
+	key := requestKey(event)
+	if err := h.Store.Update(ctx, func(tx store.Tx) error {
+		if err := tx.Put(h.auditBucket(), key, event); err != nil {
+			return fmt.Errorf("seed old audit: %w", err)
+		}
+		return tx.Put(store.RequestReconciliationCursorBucket, h.Scope, key)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for pass := range 2 {
+		if err := h.index(ctx, market, market.finalized); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.reconcileLegacyWork(ctx, market, market.finalized, h.ChainID, h.Market); err != nil {
+			t.Fatal(err)
+		}
+		for _, kind := range []workKind{hedgeWork, settleWork} {
+			_, found, err := store.Read[chain.RequestEvent](ctx, h.Store, h.workBucket(kind), key)
+			if err != nil || found != (pass == 0) {
+				t.Fatalf("pass %d, %s work present = %t: %v", pass, kind, found, err)
+			}
+			if err := h.complete(ctx, kind, event); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := h.Store.Update(ctx, func(tx store.Tx) error {
+			return tx.Delete(store.RequestScanStartBucket, h.Scope)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
