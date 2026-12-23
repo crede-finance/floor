@@ -11,6 +11,7 @@ import {MockTokenizedStock} from "../../src/mocks/MockTokenizedStock.sol";
 import {MockUSDC} from "../../src/mocks/MockUSDC.sol";
 import {PrecompileView} from "../../src/views/PrecompileView.sol";
 import {FloorFixture} from "../helpers/FloorFixture.sol";
+import {quoteLimits} from "../helpers/RequestLimits.sol";
 import {FloorDeployment} from "../invariant/FloorHandler.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {IERC20Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
@@ -51,50 +52,164 @@ contract FloorMarketTest is FloorFixture {
         _deployment.relayedView.postMark(TICKER, 100e18, 1, uint64(vm.getBlockTimestamp()));
     }
 
+    function test_noRequestCanBypassBorrowerLimits() public {
+        bytes memory data = abi.encodeWithSignature(
+            "requestLoan(uint256,uint256,uint64,uint256,uint256)", COLLATERAL, STRIKE, _expiry(), PRINCIPAL, MAX_PREMIUM
+        );
+        vm.prank(_borrower);
+        (bool accepted,) = address(_market).call(data);
+        assertFalse(accepted, "unprotected request still accepted");
+        assertEq(_market.nextRequestId(), 1);
+        assertEq(_vault.reserved(), 0);
+        assertEq(_stock.balanceOf(_borrower), 3 * COLLATERAL);
+    }
+
+    function test_rehearsalWindowAllowsFundingThroughMinuteTwentyThenCancellation() public {
+        IFloorMarket.Params memory p = _market.params();
+        p.requestTimeout = 1 hours + 1;
+        vm.expectRevert(IFloorMarket.InvalidParams.selector);
+        _market.setParams(p);
+        p.requestTimeout = 20 minutes;
+        _market.setParams(p);
+
+        uint256 funded = _request(MAX_PREMIUM);
+        uint256 expired = _request(MAX_PREMIUM);
+        uint256 cutoff = vm.getBlockTimestamp() + 20 minutes;
+        vm.warp(cutoff);
+        vm.expectPartialRevert(IFloorMarket.RequestNotTimedOut.selector);
+        _market.cancelRequest(expired);
+        _fund(funded);
+
+        vm.warp(cutoff + 1);
+        _expectFillError(expired, _fill(expired), IFloorMarket.RequestTimedOut.selector);
+        _market.cancelRequest(expired);
+        assertEq(_market.claimableCollateral(_borrower), COLLATERAL);
+        assertEq(_vault.reserved(), 0);
+        assertEq(_vault.outstandingPrincipal(), PRINCIPAL);
+    }
+
+    // A request accepted under borrower limits must keep the agreed terms,
+    // a funding cutoff no later than approved and repayment within the quote.
+    function test_changedTermsBeforeInclusionCannotLockBorrowerCollateral() public {
+        IFloorMarket.RequestLimits memory limits = _quotedLimits();
+        IFloorMarket.Params memory p = _market.params();
+        p.borrowRateBps = 2000;
+        _market.setParams(p);
+        uint64 expiry = _expiry();
+        vm.expectRevert(IFloorMarket.RequestTermsChanged.selector);
+        vm.prank(_borrower);
+        _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM, limits);
+
+        p.borrowRateBps = limits.terms.borrowRateBps;
+        p.gracePeriod -= 1 hours;
+        _market.setParams(p);
+        vm.expectRevert(IFloorMarket.RequestTermsChanged.selector);
+        vm.prank(_borrower);
+        _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM, limits);
+        assertEq(_market.nextRequestId(), 1);
+        assertEq(_vault.reserved(), 0);
+        assertEq(_stock.balanceOf(_borrower), 3 * COLLATERAL);
+    }
+
+    function test_borrowerLimitsRejectOneExtraUnitOrSecond() public {
+        IFloorMarket.RequestLimits memory limits = _quotedLimits();
+        uint64 expiry = _expiry();
+        limits.maxRepayment--;
+        vm.expectPartialRevert(IFloorMarket.RepaymentAboveCap.selector);
+        vm.prank(_borrower);
+        _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM, limits);
+
+        limits.maxRepayment++;
+        vm.warp(vm.getBlockTimestamp() + 1);
+        vm.expectPartialRevert(IFloorMarket.FundingTooLate.selector);
+        vm.prank(_borrower);
+        _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM, limits);
+        assertEq(_market.nextRequestId(), 1);
+        assertEq(_vault.reserved(), 0);
+        assertEq(_stock.balanceOf(_borrower), 3 * COLLATERAL);
+    }
+
+    function testFuzz_borrowerLimitsHoldThroughFunding(uint64 delay) public {
+        IFloorMarket.RequestLimits memory limits = _quotedLimits();
+        uint64 expiry = _expiry();
+        vm.prank(_borrower);
+        uint256 id = _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM, limits);
+
+        IFloorMarket.Params memory p = _market.params();
+        p.requestTimeout = 1 hours;
+        p.borrowRateBps = 2000;
+        _market.setParams(p);
+        IFloorMarket.Request memory r = _market.getRequest(id);
+        assertEq(abi.encode(r.terms), abi.encode(limits.terms));
+        assertEq(r.requestedAt + r.terms.requestTimeout, limits.latestFundingAt);
+        vm.warp(bound(delay, 0, limits.terms.requestTimeout) + r.requestedAt);
+        _fund(id);
+        assertLe(_market.getLoan(id).repayment, limits.maxRepayment);
+        assertEq(_usdc.balanceOf(_borrower), PRINCIPAL - MAX_PREMIUM);
+        assertEq(_vault.reserved(), 0);
+    }
+
+    function _quotedLimits() private view returns (IFloorMarket.RequestLimits memory limits) {
+        limits.terms = IFloorMarket.Terms({
+            requestTimeout: 120,
+            gracePeriod: 6 hours,
+            settlementDeadline: 24 hours,
+            auctionDuration: 6 hours,
+            bufferBps: 500,
+            borrowRateBps: 1000,
+            auctionStartBps: 10_500,
+            auctionFloorBps: 5000
+        });
+        limits.maxRepayment = 8_516_301_370;
+        limits.latestFundingAt = uint64(vm.getBlockTimestamp() + limits.terms.requestTimeout);
+    }
+
     function test_requestRejectsInvalidTermsCollateralAndCaps() public {
         uint64 expiry = _expiry();
+        IFloorMarket.RequestLimits memory limits = _quotedLimits();
         vm.expectRevert(IFloorMarket.ZeroAmount.selector);
-        _market.requestLoan(0, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM);
+        _market.requestLoan(0, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM, limits);
         vm.expectRevert(IFloorMarket.ZeroAmount.selector);
-        _market.requestLoan(COLLATERAL, STRIKE, expiry, 0, MAX_PREMIUM);
+        _market.requestLoan(COLLATERAL, STRIKE, expiry, 0, MAX_PREMIUM, limits);
         vm.expectPartialRevert(IFloorMarket.TermOutOfBounds.selector);
-        _market.requestLoan(COLLATERAL, STRIKE, uint64(vm.getBlockTimestamp()), PRINCIPAL, MAX_PREMIUM);
+        _market.requestLoan(COLLATERAL, STRIKE, uint64(vm.getBlockTimestamp()), PRINCIPAL, MAX_PREMIUM, limits);
         vm.expectPartialRevert(IFloorMarket.TermOutOfBounds.selector);
-        _market.requestLoan(COLLATERAL, STRIKE, expiry + 10 days, PRINCIPAL, MAX_PREMIUM);
+        _market.requestLoan(COLLATERAL, STRIKE, expiry + 10 days, PRINCIPAL, MAX_PREMIUM, limits);
         vm.expectPartialRevert(IFloorMarket.StrikeOutOfBounds.selector);
-        _market.requestLoan(COLLATERAL, 69e18, expiry, PRINCIPAL, MAX_PREMIUM);
+        _market.requestLoan(COLLATERAL, 69e18, expiry, PRINCIPAL, MAX_PREMIUM, limits);
         vm.expectPartialRevert(IFloorMarket.StrikeOutOfBounds.selector);
-        _market.requestLoan(COLLATERAL, 96e18, expiry, PRINCIPAL, MAX_PREMIUM);
+        _market.requestLoan(COLLATERAL, 96e18, expiry, PRINCIPAL, MAX_PREMIUM, limits);
         vm.expectPartialRevert(IFloorMarket.PerLoanCapExceeded.selector);
-        _market.requestLoan(COLLATERAL, STRIKE, expiry, 10_001 * UNIT, MAX_PREMIUM);
+        _market.requestLoan(COLLATERAL, STRIKE, expiry, 10_001 * UNIT, MAX_PREMIUM, limits);
         vm.expectPartialRevert(IFloorMarket.RepaymentAboveCap.selector);
-        _market.requestLoan(COLLATERAL, STRIKE, expiry, 8550 * UNIT, MAX_PREMIUM);
+        _market.requestLoan(COLLATERAL, STRIKE, expiry, 8550 * UNIT, MAX_PREMIUM, limits);
 
         _request(MAX_PREMIUM);
         IFloorMarket.Params memory p = _market.params();
         p.borrowCap = p.perLoanCap;
         _market.setParams(p);
         vm.expectPartialRevert(IFloorMarket.BorrowCapExceeded.selector);
-        _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM);
+        _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM, limits);
     }
 
     function test_requestRejectsStaleFutureAndUnavailableMarks() public {
         vm.warp(vm.getBlockTimestamp() + 61);
         uint64 expiry = _expiry();
+        IFloorMarket.RequestLimits memory limits = _quotedLimits();
         vm.expectPartialRevert(IFloorMarket.StaleMark.selector);
-        _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM);
+        _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM, limits);
         vm.mockCall(
             address(_deployment.relayedView),
             abi.encodeCall(IMarketView.mark, (TICKER)),
             abi.encode(IMarketView.Mark(100e18, 2, uint64(vm.getBlockTimestamp() + 1)))
         );
         vm.expectPartialRevert(IFloorMarket.MarkAheadOfBlock.selector);
-        _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM);
+        _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM, limits);
         vm.clearMockedCalls();
 
         _market.setMarketView(new PrecompileView());
         vm.expectRevert(IMarketView.NotAvailable.selector);
-        _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM);
+        _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM, limits);
     }
 
     function test_configurationAndPausePermissions() public {
@@ -126,8 +241,9 @@ contract FloorMarketTest is FloorFixture {
         vm.prank(_deployment.guardian);
         _market.pause();
         uint64 expiry = _expiry();
+        IFloorMarket.RequestLimits memory limits = _quotedLimits();
         vm.expectRevert(Pausable.EnforcedPause.selector);
-        _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM);
+        _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, MAX_PREMIUM, limits);
         vm.expectRevert(Pausable.EnforcedPause.selector);
         _market.fundLoan(id, fill, signatures);
         vm.expectPartialRevert(Ownable.OwnableUnauthorizedAccount.selector);
@@ -379,6 +495,65 @@ contract FloorMarketTest is FloorFixture {
         _expectSettlementError(id, _settlement(id, 90e18), IFloorMarket.HedgeAlreadySettled.selector);
     }
 
+    function test_repaidLoansStillNeedTreasuryCapacityUntilSettlement() public {
+        uint256 first = _request(MAX_PREMIUM);
+        uint256 second = _request(MAX_PREMIUM);
+        assertEq(_market.maxUnsettledPayoff(), 0);
+        _usdc.mint(address(this), 2 * PRINCIPAL);
+        _fund(first);
+        _market.repay(first);
+        _fund(second);
+        _market.repay(second);
+        assertEq(_vault.outstandingPrincipal(), 0);
+        assertEq(_market.maxUnsettledPayoff(), 18_000 * UNIT);
+
+        vm.warp(_market.getRequest(first).expiry);
+        _settle(second, 100e18);
+        assertEq(_market.maxUnsettledPayoff(), 9000 * UNIT);
+        _settle(first, 0);
+        assertEq(_market.maxUnsettledPayoff(), 0);
+        assertEq(_market.claimable(_borrower), 9000 * UNIT);
+    }
+
+    // Characterize the testnet vault. It has no record of former shareholders.
+    function test_lateRecoveryAfterLastRedemptionDoesNotPayExitedLender() public {
+        uint256 id = _request(MAX_PREMIUM);
+        _fund(id);
+        IFloorMarket.Request memory r = _market.getRequest(id);
+        vm.warp(uint256(r.expiry) + r.terms.settlementDeadline + 1);
+        _market.startAuction(id);
+        vm.warp(vm.getBlockTimestamp() + r.terms.auctionDuration);
+        assertEq(_market.buy(id), 4500 * UNIT);
+        _market.resolve(id);
+        assertEq(_market.maxUnsettledPayoff(), 9000 * UNIT);
+        assertEq(_vault.outstandingPrincipal(), 0);
+        _vault.redeem(_vault.balanceOf(address(this)), address(this), address(this));
+        uint256 balance = _usdc.balanceOf(address(this));
+        uint256 idle = _vault.idle();
+
+        _settle(id, 60e18);
+        assertEq(_market.maxUnsettledPayoff(), 0);
+        assertEq(_vault.totalSupply(), 0);
+        assertEq(_vault.idle(), idle + 3000 * UNIT);
+        assertEq(_usdc.balanceOf(address(this)), balance);
+    }
+
+    function test_unsoldLotKeepsSettledCashOutsideVault() public {
+        uint256 id = _request(MAX_PREMIUM);
+        _fund(id);
+        IFloorMarket.Request memory r = _market.getRequest(id);
+        vm.warp(uint256(r.expiry) + r.terms.gracePeriod + 1);
+        _settle(id, 60e18);
+        _market.startAuction(id);
+        vm.warp(vm.getBlockTimestamp() + r.terms.auctionDuration + 1 days);
+        vm.expectPartialRevert(IFloorMarket.NotSold.selector);
+        _market.resolve(id);
+        assertEq(_market.auctionPrice(id), 3000 * UNIT);
+        assertEq(_usdc.balanceOf(address(_market)), 3000 * UNIT);
+        assertEq(_vault.available(), 16_500 * UNIT);
+        assertEq(_vault.outstandingPrincipal(), PRINCIPAL);
+    }
+
     function test_underfundedTreasuryLeavesSettlementPendingUntilFullPayoff() public {
         uint256 id = _request(MAX_PREMIUM);
         _fund(id);
@@ -397,6 +572,7 @@ contract FloorMarketTest is FloorFixture {
         assertFalse(_market.getLoan(id).hedgeSettled);
         assertEq(_market.getLoan(id).payoff, 0);
         assertEq(_usdc.balanceOf(treasury), 2400 * UNIT);
+        assertEq(_market.maxUnsettledPayoff(), 9000 * UNIT);
 
         _usdc.mint(treasury, 600 * UNIT);
         _market.settleHedge(id, settlement, signatures);
@@ -452,6 +628,47 @@ contract FloorMarketTest is FloorFixture {
         assertEq(_market.claimable(_borrower), price - repayment + 1000 * UNIT);
     }
 
+    // Compare the same loan in two branches. Both return all tokens to the
+    // borrower. With no competing bids the cash difference equals unpaid debt.
+    function test_thinAuctionCanRewardDefaultEvenWhenThePutPays() public {
+        IFloorMarket.Params memory p = _market.params();
+        p.auctionDuration = 55 minutes;
+        _market.setParams(p);
+        uint256 id = _request(MAX_PREMIUM);
+        _fund(id);
+        IFloorMarket.Request memory r = _market.getRequest(id);
+        vm.warp(r.expiry);
+        _settle(id, 60e18);
+        _usdc.mint(_borrower, 200 * UNIT);
+        vm.prank(_borrower);
+        _usdc.approve(address(_market), type(uint256).max);
+        uint256 initial = _usdc.balanceOf(_borrower);
+        uint256 beforeChoice = vm.snapshotState();
+
+        vm.startPrank(_borrower);
+        _market.repay(id);
+        _market.claimCollateral();
+        _market.claim();
+        vm.stopPrank();
+        uint256 netRepayment = initial - _usdc.balanceOf(_borrower);
+        assertEq(netRepayment, 5_516_301_370);
+        assertEq(_stock.balanceOf(_borrower), 3 * COLLATERAL);
+
+        assertTrue(vm.revertToState(beforeChoice));
+        vm.warp(uint256(r.expiry) + r.terms.gracePeriod + 1);
+        _market.startAuction(id);
+        vm.warp(vm.getBlockTimestamp() + 25 minutes);
+        vm.prank(_borrower);
+        assertEq(_market.buy(id), 4800 * UNIT);
+        _market.resolve(id);
+        assertEq(_stock.balanceOf(_borrower), 3 * COLLATERAL);
+        assertEq(_market.claimable(_borrower), 0);
+        uint256 difference = netRepayment - (initial - _usdc.balanceOf(_borrower));
+        IFloorMarket.Loan memory loan = _market.getLoan(id);
+        assertEq(difference, 716_301_370);
+        assertEq(difference, loan.repayment - loan.vaultReceived);
+    }
+
     function test_lightpaperFullPutAndThinAuctionLeavePrincipalLoss() public {
         // The 105% to 50% curve drops one percentage point per minute, reaching exactly 80% after 25 minutes.
         IFloorMarket.Params memory p = _market.params();
@@ -491,8 +708,9 @@ contract FloorMarketTest is FloorFixture {
 
     function _request(uint256 maxPremium) private returns (uint256 id) {
         uint64 expiry = _expiry();
+        IFloorMarket.RequestLimits memory limits = quoteLimits(_market.params(), PRINCIPAL, expiry);
         vm.prank(_borrower);
-        return _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, maxPremium);
+        return _market.requestLoan(COLLATERAL, STRIKE, expiry, PRINCIPAL, maxPremium, limits);
     }
 
     function _fund(uint256 id) private {

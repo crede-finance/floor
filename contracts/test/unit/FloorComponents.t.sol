@@ -11,6 +11,7 @@ import {IRelayedView} from "../../src/interfaces/IRelayedView.sol";
 import {MockUSDC} from "../../src/mocks/MockUSDC.sol";
 import {PrecompileView} from "../../src/views/PrecompileView.sol";
 import {FloorFixture} from "../helpers/FloorFixture.sol";
+import {quoteLimits} from "../helpers/RequestLimits.sol";
 import {FloorDeployment} from "../invariant/FloorHandler.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
@@ -114,8 +115,10 @@ contract FloorComponentsTest is FloorFixture {
 
         stock.approve(address(market), 100e18);
         stock.setFee(TransferFeeToken.Fee.Recipient);
+        uint64 expiry = uint64(vm.getBlockTimestamp() + 7 days);
+        IFloorMarket.RequestLimits memory limits = quoteLimits(market.params(), 8000 * UNIT, expiry);
         vm.expectRevert(abi.encodeWithSelector(IFloorMarket.TransferAmountMismatch.selector, 100e18, 100e18 - 1));
-        market.requestLoan(100e18, 90e18, uint64(vm.getBlockTimestamp() + 7 days), 8000 * UNIT, 125 * UNIT);
+        market.requestLoan(100e18, 90e18, expiry, 8000 * UNIT, 125 * UNIT, limits);
         assertEq(market.nextRequestId(), 1);
         assertEq(stock.balanceOf(address(market)), 0);
         assertEq(vault.reserved(), 0);
@@ -315,6 +318,21 @@ contract FloorComponentsTest is FloorFixture {
         vault.onRepaid(0, 1e18);
         assertEq(token.balanceOf(address(this)), marketBalance);
         assertEq(vault.idle(), 0);
+    }
+
+    function test_staticRelayStampsInclusionAndAllowsSameSecondHeartbeat() public {
+        vm.warp(12_345);
+        vm.startPrank(d.relayer);
+        d.relayedView.postMark(TICKER, 100e18, 0, 0);
+        d.relayedView.postMark(TICKER, 101e18, 0, 0);
+        IMarketView.Mark memory observation = d.relayedView.mark(TICKER);
+        assertEq(observation.price, 101e18);
+        assertEq(observation.coreBlock, 0);
+        assertEq(observation.coreTimestamp, 12_345);
+
+        vm.expectPartialRevert(IRelayedView.MarkNotNewer.selector);
+        d.relayedView.postMark(TICKER, 102e18, 1, 12_345);
+        vm.stopPrank();
     }
 
     function test_relayerAllowlistAndZeroPrice() public {

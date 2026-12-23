@@ -39,6 +39,11 @@ import (
 	"github.com/crede-finance/floor/keeper/internal/worker"
 )
 
+const (
+	localRequestWindow     = 120
+	rehearsalRequestWindow = 20 * 60 // Approved mock exercise, in seconds.
+)
+
 func TestAnvilLifecycle(t *testing.T) {
 	bin := t.TempDir()
 	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin+string(os.PathSeparator), "./cmd/...")
@@ -47,15 +52,17 @@ func TestAnvilLifecycle(t *testing.T) {
 		t.Fatalf("build keepers: %v\n%s", err, out)
 	}
 	for _, scenario := range []struct {
-		name  string
-		crash bool
-		reorg bool
+		name   string
+		crash  bool
+		reorg  bool
+		window uint64
 	}{
-		{"clean-and-reorg", false, true},
-		{"restart-after-execution", true, false},
+		{"clean-and-reorg", false, true, localRequestWindow},
+		{"restart-after-execution", true, false, localRequestWindow},
+		{"controlled-20-minute-window", false, false, rehearsalRequestWindow},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			testLifecycle(t, bin, scenario.crash, scenario.reorg)
+			testLifecycle(t, bin, scenario.crash, scenario.reorg, scenario.window)
 		})
 	}
 	t.Run("upgrade-saved-funding", func(t *testing.T) {
@@ -74,8 +81,7 @@ func testFundedPurchaseUpgrade(t *testing.T, bin string, cancelRequest bool) {
 	postFixtureMark(t, f, 100)
 	f.waitMark(t, priceUnits(100))
 	requestID := big.NewInt(1)
-	receipt := f.send(t, f.borrower, f.market, market.PackRequestLoan(
-		priceUnits(1), priceUnits(90), f.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+	receipt := f.send(t, f.borrower, f.market, f.packRequest(t, market, priceUnits(1), priceUnits(90)))
 	f.mine(t, 5)
 	if err := f.client.ResumeTransactions(f.ctx, false); err != nil {
 		t.Fatal(err)
@@ -185,8 +191,7 @@ func TestAnvilBorrowerClaimsCollateralFromExpiredRequest(t *testing.T) {
 	f.waitMark(t, priceUnits(100))
 
 	collateral, id := priceUnits(1), big.NewInt(1)
-	f.send(t, f.borrower, f.market, market.PackRequestLoan(
-		collateral, priceUnits(90), f.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+	f.send(t, f.borrower, f.market, f.packRequest(t, market, collateral, priceUnits(90)))
 	request, err := f.client.Request(f.ctx, nil, id)
 	if err != nil {
 		t.Fatal(err)
@@ -227,8 +232,7 @@ func TestAnvilSlowFinalityRestartRecoversPersistedPurchase(t *testing.T) {
 	f.waitMark(t, priceUnits(100))
 
 	collateral := priceUnits(1)
-	receipt := f.send(t, f.borrower, f.market, market.PackRequestLoan(
-		collateral, priceUnits(90), f.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+	receipt := f.send(t, f.borrower, f.market, f.packRequest(t, market, collateral, priceUnits(90)))
 	id := big.NewInt(1)
 	request, err := f.client.Request(f.ctx, nil, id)
 	if err != nil {
@@ -264,8 +268,7 @@ func TestAnvilSlowFinalityRestartRecoversPersistedPurchase(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	f.send(t, f.borrower, f.market, market.PackRequestLoan(
-		collateral, priceUnits(90), f.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+	f.send(t, f.borrower, f.market, f.packRequest(t, market, collateral, priceUnits(90)))
 	f.mine(t, 5)
 	f.warp(t, request.RequestedAt+request.Terms.RequestTimeout+5)
 	lag, window, err := f.client.FinalityWindow(f.ctx)
@@ -315,8 +318,7 @@ func TestAnvilDeploymentAnchorSurvivesScanCorrectionAndSeparatesReset(t *testing
 	postFixtureMark(t, f, 100)
 	f.waitMark(t, priceUnits(100))
 	collateral := priceUnits(1)
-	receipt := f.send(t, f.borrower, f.market, market.PackRequestLoan(
-		collateral, priceUnits(90), f.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+	receipt := f.send(t, f.borrower, f.market, f.packRequest(t, market, collateral, priceUnits(90)))
 	f.mine(t, 5)
 	id := big.NewInt(1)
 	purchaseID, err := venue.NewPurchaseID(first.ChainID, first.Market, id)
@@ -399,8 +401,7 @@ func TestAnvilRejectsJournalReplayAfterPostDeploymentRollback(t *testing.T) {
 	var snapshot string
 	f.call(t, &snapshot, "evm_snapshot")
 	request := func(strike int64) *types.Receipt {
-		return f.send(t, f.borrower, f.market, market.PackRequestLoan(
-			priceUnits(1), priceUnits(strike), f.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+		return f.send(t, f.borrower, f.market, f.packRequest(t, market, priceUnits(1), priceUnits(strike)))
 	}
 	first := request(90)
 	f.mine(t, 5)
@@ -453,8 +454,7 @@ func TestAnvilFundingCacheFollowsReplacementFundingBlock(t *testing.T) {
 	postFixtureMark(t, f, 100)
 	f.waitMark(t, priceUnits(100))
 	requestID := big.NewInt(1)
-	receipt := f.send(t, f.borrower, f.market, market.PackRequestLoan(
-		priceUnits(1), priceUnits(90), f.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+	receipt := f.send(t, f.borrower, f.market, f.packRequest(t, market, priceUnits(1), priceUnits(90)))
 	event := chain.RequestEvent{ID: requestID, BlockNumber: receipt.BlockNumber.Uint64(), BlockHash: receipt.BlockHash}
 	f.mine(t, 5)
 	if err := f.client.ResumeTransactions(f.ctx, false); err != nil {
@@ -546,8 +546,7 @@ func TestAnvilSharedSenderVerifiesJournalOriginMarket(t *testing.T) {
 	}
 	var snapshot string
 	f.call(t, &snapshot, "evm_snapshot")
-	f.send(t, f.borrower, f.market, market.PackRequestLoan(
-		priceUnits(1), priceUnits(90), f.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+	f.send(t, f.borrower, f.market, f.packRequest(t, market, priceUnits(1), priceUnits(90)))
 	f.invoke(t, f.owner, f.market, "FloorMarket", "pause")
 	f.mine(t, 5)
 	hedge := worker.Hedge{
@@ -692,10 +691,10 @@ func TestAnvilStaticHeartbeatUsesInclusionTimeAndRefusesFastHost(t *testing.T) {
 	}
 }
 
-func testLifecycle(t *testing.T, bin string, crash, reorg bool) {
+func testLifecycle(t *testing.T, bin string, crash, reorg bool, window uint64) {
 	t.Helper()
 	fixture := startAnvil(t)
-	cfg, market, usdc := fixture.deploy(t)
+	cfg, market, usdc := fixture.deployWithWindow(t, window)
 	if reorg {
 		cfg.RPC = "ws://" + strings.TrimPrefix(cfg.RPC, "http://")
 	}
@@ -730,8 +729,7 @@ func testLifecycle(t *testing.T, bin string, crash, reorg bool) {
 		})
 		var snapshot string
 		fixture.call(t, &snapshot, "evm_snapshot")
-		removed := fixture.send(t, fixture.borrower, fixture.market, market.PackRequestLoan(
-			priceUnits(2), priceUnits(90), fixture.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+		removed := fixture.send(t, fixture.borrower, fixture.market, fixture.packRequest(t, market, priceUnits(2), priceUnits(90)))
 		finalized, err := fixture.client.Finalized(fixture.ctx)
 		if err != nil || finalized.Number.Cmp(removed.BlockNumber) >= 0 {
 			t.Fatalf("fixture request was not unfinalized: head=%v err=%v", finalized, err)
@@ -769,10 +767,8 @@ func testLifecycle(t *testing.T, bin string, crash, reorg bool) {
 		}
 	}
 
-	replacement := fixture.send(t, fixture.borrower, fixture.market, market.PackRequestLoan(
-		priceUnits(1), priceUnits(90), fixture.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
-	fixture.send(t, fixture.borrower, fixture.market, market.PackRequestLoan(
-		priceUnits(1), priceUnits(90), fixture.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+	replacement := fixture.send(t, fixture.borrower, fixture.market, fixture.packRequest(t, market, priceUnits(1), priceUnits(90)))
+	fixture.send(t, fixture.borrower, fixture.market, fixture.packRequest(t, market, priceUnits(1), priceUnits(90)))
 	fixture.mine(t, 5)
 	if crash {
 		sentinel := filepath.Join(fixture.dir, "executed")
@@ -825,7 +821,19 @@ func testLifecycle(t *testing.T, bin string, crash, reorg bool) {
 	}
 	stopProcess(hedge)
 
+	checkExposure := func(want int64) {
+		t.Helper()
+		var out hexutil.Bytes
+		fixture.call(t, &out, "eth_call", map[string]any{
+			"to": fixture.market, "data": hexutil.Bytes(market.PackMaxUnsettledPayoff()),
+		}, "latest")
+		got, err := market.UnpackMaxUnsettledPayoff(out)
+		if err != nil || got.Cmp(big.NewInt(want)) != 0 {
+			t.Fatalf("unsettled exposure = %v, want %d: %v", got, want, err)
+		}
+	}
 	fixture.send(t, fixture.borrower, fixture.market, market.PackRepay(big.NewInt(1)))
+	checkExposure(180_000_000)
 	fixture.warp(t, fixture.expiry-20)
 	relayProcess = startProcess(t, filepath.Join(bin, "relayer"), append(env, "FLOOR_STATIC_PRICE="+priceUnits(65).String()))
 	fixture.waitMark(t, priceUnits(65))
@@ -844,6 +852,7 @@ func testLifecycle(t *testing.T, bin string, crash, reorg bool) {
 			t.Fatalf("loan %d settlement: %+v, %v", id, loan, err)
 		}
 	}
+	checkExposure(0)
 	waitFor(t, "unpaid loan in auction", func() bool {
 		loan, err := fixture.client.Loan(fixture.ctx, nil, big.NewInt(2))
 		return err == nil && loan.Status == chain.LoanDefaulted
@@ -941,6 +950,7 @@ type anvilFixture struct {
 	buyer, treasury common.Address
 	market, relay   common.Address
 	expiry          uint64
+	requestTimeout  uint64
 	keyPath         string
 }
 
@@ -986,6 +996,30 @@ func startAnvilOnChain(t *testing.T, chainID uint64) *anvilFixture {
 
 func (f *anvilFixture) deploy(t *testing.T) (config, *bindings.FloorMarket, common.Address) {
 	t.Helper()
+	return f.deployWithWindow(t, localRequestWindow)
+}
+
+// Use the reviewed fixture terms, independently of the values read by the keeper.
+// Allow 60 seconds for request inclusion before the entire funding window begins.
+func (f *anvilFixture) packRequest(t *testing.T, market *bindings.FloorMarket, collateral, strike *big.Int) []byte {
+	t.Helper()
+	head, err := f.rpc.HeaderByNumber(f.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits := bindings.IFloorMarketRequestLimits{
+		Terms: bindings.IFloorMarketTerms{
+			RequestTimeout: f.requestTimeout, GracePeriod: 3600, SettlementDeadline: 7200, AuctionDuration: 3600,
+			BufferBps: 500, BorrowRateBps: 1000, AuctionStartBps: 10500, AuctionFloorBps: 5000,
+		},
+		MaxRepayment: big.NewInt(50_100_000), LatestFundingAt: head.Time + f.requestTimeout + 60,
+	}
+	return market.PackRequestLoan(collateral, strike, f.expiry, big.NewInt(50_000_000), big.NewInt(100_000), limits)
+}
+
+func (f *anvilFixture) deployWithWindow(t *testing.T, window uint64) (config, *bindings.FloorMarket, common.Address) {
+	t.Helper()
+	f.requestTimeout = window
 	key, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -1006,7 +1040,7 @@ func (f *anvilFixture) deploy(t *testing.T) (config, *bindings.FloorMarket, comm
 	copy(ticker[:], "NVDA")
 	f.market = f.create(t, "FloorMarket", f.owner, f.owner, f.treasury, collateral, ticker, vault, attestor, f.relay,
 		bindings.IFloorMarketParams{
-			MinTerm: 3 * 24 * 3600, MaxTerm: 10 * 24 * 3600, RequestTimeout: 120,
+			MinTerm: 3 * 24 * 3600, MaxTerm: 10 * 24 * 3600, RequestTimeout: window,
 			GracePeriod: 3600, SettlementDeadline: 7200, AuctionDuration: 3600, MaxMarkAge: 60,
 			MinStrikeBps: 7000, MaxStrikeBps: 9500, BufferBps: 500, BorrowRateBps: 1000,
 			AuctionStartBps: 10500, AuctionFloorBps: 5000, BorrowCap: big.NewInt(50_000_000_000),
@@ -2204,5 +2238,88 @@ func TestAnvilMeasureFinality(t *testing.T) {
 	}
 	if nonnegativeUint64(int64(len(rows)-1)) != summary.SamplesAttempted {
 		t.Fatalf("CSV data rows = %d, want samples_attempted = %d", len(rows)-1, summary.SamplesAttempted)
+	}
+}
+
+// Simulate a network where the contract's block.number differs from RPC
+// receipt heights. This fixture says nothing about a particular public RPC.
+func TestAnvilMarketCreationUsesReceiptHeight(t *testing.T) {
+	f := startAnvil(t)
+	cfg, market, _ := f.deploy(t)
+	code, err := f.rpc.CodeAt(f.ctx, f.market, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	word := func(block uint64) []byte { return new(big.Int).SetUint64(block).FillBytes(make([]byte, 32)) }
+	height := cfg.DeploymentBlock
+	head, err := f.client.Head(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reported := range []uint64{height - 1, height + 1, head.Number.Uint64() + 100} {
+		fake := bytes.ReplaceAll(code, word(height), word(reported))
+		var result any
+		f.call(t, &result, "anvil_setCode", f.market, hexutil.Bytes(fake))
+		f.mine(t, 1)
+		addr := f.market
+		output, err := f.rpc.CallContract(f.ctx, ethereum.CallMsg{To: &addr, Data: market.PackDeploymentBlock()}, nil)
+		if err != nil || !bytes.Equal(output, word(reported)) {
+			t.Fatalf("fixture height = %x, want %d: %v", output, reported, err)
+		}
+		client, err := connect(f.ctx, cfg, f.db, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.RPC.Close()
+		if client.Scope != f.client.Scope || client.Deployment != height {
+			t.Fatalf("bound to reported height %d instead of RPC creation %d: %s vs %s", reported, height, client.Scope, f.client.Scope)
+		}
+	}
+
+	// An older keeper may already have traded under the reported height.
+	// Opening an empty namespace here could repeat that purchase.
+	wrong, err := f.client.BlockHash(f.ctx, height-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := f.client.Scope[:strings.LastIndex(f.client.Scope, "/")+1] + wrong.Hex()
+	if err := f.db.Update(f.ctx, func(tx store.Tx) error {
+		return tx.Put("deployment-anchors", scope, chain.RequestCheckpoint{Block: height - 1, Hash: wrong})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var result any
+	f.call(t, &result, "anvil_setCode", f.market, hexutil.Bytes(bytes.ReplaceAll(code, word(height), word(height-1))))
+	f.mine(t, 1)
+	client, err := connect(f.ctx, cfg, f.db, nil, nil)
+	if err == nil {
+		client.RPC.Close()
+		t.Fatal("abandoned an existing journal under a different deployment anchor")
+	}
+	if !strings.Contains(err.Error(), "has no creation receipt") {
+		t.Fatal(err)
+	}
+}
+
+func TestAnvilCorrectingScanRestoresMissedRequestInPlace(t *testing.T) {
+	f := startAnvil(t)
+	cfg, market, _ := f.deploy(t)
+	postFixtureMark(t, f, 100)
+	f.waitMark(t, priceUnits(100))
+	receipt := f.send(t, f.borrower, f.market, f.packRequest(t, market, priceUnits(1), priceUnits(90)))
+	f.mine(t, 8)
+	late := cfg
+	late.DeploymentBlock = receipt.BlockNumber.Uint64() + 1
+	logger := slog.New(slog.DiscardHandler)
+	for i, config := range []config{late, cfg, cfg} {
+		if err := upgradeState(f.ctx, config, logger); err != nil {
+			t.Fatal(err)
+		}
+		for _, kind := range []string{"hedge", "settle"} {
+			events, err := store.Each[chain.RequestEvent](f.ctx, f.db, "request-work/"+kind+"/"+f.client.Scope)
+			if err != nil || (i == 0 && len(events) != 0) || (i > 0 && (len(events) != 1 || events[0].BlockHash != receipt.BlockHash)) {
+				t.Fatalf("step %d, %s: %v %v", i, kind, events, err)
+			}
+		}
 	}
 }

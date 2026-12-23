@@ -11,7 +11,7 @@ abi() {
 		| {contracts: {($contract): {abi: ., "userdoc": {}, "devdoc": {}}}}
 	' --arg contract "$1" "out/$1.sol/$1.json"
 }
-abi FloorMarket 'getRequest getLoan params underlying paused priceScale deploymentBlock hedgeTreasury attestor usdc fundLoan rejectRequest cancelRequest settleHedge startAuction resolve requestLoan repay buy claimCollateral claimableCollateral LoanRequested LoanFunded CollateralClaimableCredited CollateralClaimed' > "$work/market"
+abi FloorMarket 'getRequest getLoan params underlying paused priceScale deploymentBlock hedgeTreasury attestor usdc fundLoan rejectRequest cancelRequest settleHedge startAuction resolve requestLoan maxUnsettledPayoff repay buy claimCollateral claimableCollateral LoanRequested LoanFunded CollateralClaimableCredited CollateralClaimed' > "$work/market"
 abi HedgeAttestor 'isSigner threshold signerSetEpoch fillDigest settlementDigest' > "$work/attestor"
 abi RelayedView 'mark postMark setRelayer isRelayer RelayedMarkPosted' > "$work/relay"
 abi IERC20 'approve allowance balanceOf' > "$work/token"

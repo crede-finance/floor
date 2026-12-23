@@ -6,8 +6,8 @@ import {IHedgeAttestor} from "./IHedgeAttestor.sol";
 import {IMarketView} from "./IMarketView.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
-/// Fixed-term loans against one tokenized stock. A put at the borrower's strike is bought once off-chain and
-/// attested, so a loan cannot be liquidated during its term.
+/// Fixed-term loans against one tokenized stock. A price move cannot start an auction.
+/// A signed put fill is required for funding. Realized recovery depends on settlement and sale.
 ///
 ///   Request: Pending -> Funded | Cancelled | Rejected
 ///   Loan:    Active  -> Repaid | Defaulted -> Resolved
@@ -107,6 +107,15 @@ interface IFloorMarket {
         uint16 borrowRateBps;
         uint16 auctionStartBps;
         uint16 auctionFloorBps;
+    }
+
+    /// @param terms Exact loan terms the borrower reviewed.
+    /// @param maxRepayment Maximum principal plus interest, in USDC base units.
+    /// @param latestFundingAt Latest acceptable funding cutoff, inclusive Unix seconds.
+    struct RequestLimits {
+        Terms terms;
+        uint256 maxRepayment;
+        uint64 latestFundingAt;
     }
 
     /// @param borrower Owner of the collateral and receiver of the loan.
@@ -209,6 +218,8 @@ interface IFloorMarket {
     error ZeroAddress();
     error ZeroAmount();
     error InvalidParams();
+    error RequestTermsChanged();
+    error FundingTooLate(uint256 cutoff, uint64 latestFundingAt);
     error CollateralIsVaultAsset();
     error EmptyUnderlying();
     error InvalidHedgeTreasury(address treasury);
@@ -258,6 +269,8 @@ interface IFloorMarket {
     /// Requires a term within bounds, a strike within the configured share of a fresh mark, a worst-case
     /// repayment (interest from now to expiry) within the cap, and room under the per-loan and total borrow caps.
     ///
+    /// The caller must supply all eight quoted terms, including the rate and grace period. They must match
+    /// at inclusion, even for a favorable change. The full funding window must fit through latestFundingAt.
     /// The repayment cap is checked here with interest from request to expiry, the longest the loan can run.
     /// Funding happens later and fixes the repayment with interest from funding to expiry, which is never more,
     /// so a request that passed the cap cannot produce a loan above it.
@@ -270,10 +283,16 @@ interface IFloorMarket {
     /// @param expiry Loan and option expiry, unix seconds.
     /// @param principal Principal in USDC base units; the premium is paid out of it.
     /// @param maxPremium Highest premium accepted, USDC base units.
+    /// @param limits Terms, repayment ceiling and last acceptable funding time approved by the borrower.
     /// @return requestId Id of the request and of the loan it may become.
-    function requestLoan(uint256 collateral, uint256 strike, uint64 expiry, uint256 principal, uint256 maxPremium)
-        external
-        returns (uint256 requestId);
+    function requestLoan(
+        uint256 collateral,
+        uint256 strike,
+        uint64 expiry,
+        uint256 principal,
+        uint256 maxPremium,
+        RequestLimits calldata limits
+    ) external returns (uint256 requestId);
 
     /// Funds a pending request against an attested fill. Callable by anyone. Blocked when paused.
     /// Requires `fill.market == address(this)`. The fill must match the request id, underlying, strike and
@@ -420,6 +439,10 @@ interface IFloorMarket {
     /// @return Sum of principal over Active and Defaulted loans.
     function outstandingPrincipal() external view returns (uint256);
 
+    /// @return Sum of the maximum payoff in USDC base units for each funded, unsettled hedge.
+    /// Includes repaid and resolved loans. This is exposure, not a balance or a spending limit.
+    function maxUnsettledPayoff() external view returns (uint256);
+
     /// @return Sum of principal over Pending requests.
     function reservedPrincipal() external view returns (uint256);
 
@@ -459,7 +482,7 @@ interface IFloorMarket {
     /// @return Account the owner proposed as the next hedge treasury; zero when there is no proposal.
     function pendingHedgeTreasury() external view returns (address);
 
-    /// @return Block height at which this market was created.
+    /// @return Constructor block.number. Verify the creation receipt before using it as an RPC height.
     function deploymentBlock() external view returns (uint256);
 
     /// @return Divisor from `FloorMath.priceScale`, fixed at construction from both tokens' decimals.

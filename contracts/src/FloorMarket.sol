@@ -52,6 +52,8 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
     address public guardian;
     /// @inheritdoc IFloorMarket
     uint256 public nextRequestId = 1;
+    /// @inheritdoc IFloorMarket
+    uint256 public maxUnsettledPayoff;
 
     /// @inheritdoc IFloorMarket
     mapping(address account => uint256 amount) public claimable;
@@ -102,14 +104,21 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
     }
 
     /// @inheritdoc IFloorMarket
-    function requestLoan(uint256 collateral, uint256 strike, uint64 expiry, uint256 principal, uint256 maxPremium)
-        external
-        nonReentrant
-        whenNotPaused
-        returns (uint256 requestId)
-    {
+    function requestLoan(
+        uint256 collateral,
+        uint256 strike,
+        uint64 expiry,
+        uint256 principal,
+        uint256 maxPremium,
+        RequestLimits calldata limits
+    ) external nonReentrant whenNotPaused returns (uint256 requestId) {
         Params memory p = _params;
-        _validateRequest(p, collateral, strike, expiry, principal);
+        Terms memory terms = _terms(p);
+        require(keccak256(abi.encode(terms)) == keccak256(abi.encode(limits.terms)), RequestTermsChanged());
+        uint256 cutoff = block.timestamp + terms.requestTimeout;
+        require(cutoff <= limits.latestFundingAt, FundingTooLate(cutoff, limits.latestFundingAt));
+        uint256 repayment = _validateRequest(p, collateral, strike, expiry, principal);
+        require(repayment <= limits.maxRepayment, RepaymentAboveCap(repayment, limits.maxRepayment));
 
         requestId = nextRequestId++;
         _requests[requestId] = Request({
@@ -121,21 +130,25 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
             strike: strike,
             principal: principal,
             maxPremium: maxPremium,
-            terms: Terms({
-                requestTimeout: p.requestTimeout,
-                gracePeriod: p.gracePeriod,
-                settlementDeadline: p.settlementDeadline,
-                auctionDuration: p.auctionDuration,
-                bufferBps: p.bufferBps,
-                borrowRateBps: p.borrowRateBps,
-                auctionStartBps: p.auctionStartBps,
-                auctionFloorBps: p.auctionFloorBps
-            })
+            terms: terms
         });
 
         emit LoanRequested(requestId, msg.sender, collateral, strike, expiry, principal, maxPremium);
         vault.reserve(principal);
         collateralToken.pull(msg.sender, collateral);
+    }
+
+    function _terms(Params memory p) private pure returns (Terms memory) {
+        return Terms({
+            requestTimeout: p.requestTimeout,
+            gracePeriod: p.gracePeriod,
+            settlementDeadline: p.settlementDeadline,
+            auctionDuration: p.auctionDuration,
+            bufferBps: p.bufferBps,
+            borrowRateBps: p.borrowRateBps,
+            auctionStartBps: p.auctionStartBps,
+            auctionFloorBps: p.auctionFloorBps
+        });
     }
 
     /// @inheritdoc IFloorMarket
@@ -157,6 +170,8 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
         fillUsed[digest] = true;
         executionUsed[fill.venue][fill.executionId] = true;
         request.status = RequestStatus.Funded;
+        // A zero settlement price pays the floor, rounded down per loan.
+        maxUnsettledPayoff += FloorMath.floorValue(request.collateral, request.strike, priceScale);
         Loan storage loan = _loans[requestId];
         loan.status = LoanStatus.Active;
         loan.fundedAt = SafeCast.toUint64(block.timestamp);
@@ -228,6 +243,9 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
 
         uint256 payoff = FloorMath.payoff(request.collateral, request.strike, settlement.settlementPrice, priceScale);
         loan.hedgeSettled = true;
+        // Release the same rounded exposure even if the actual payoff is zero.
+        // A failed treasury pull rolls this back with the settlement.
+        maxUnsettledPayoff -= FloorMath.floorValue(request.collateral, request.strike, priceScale);
         loan.settlementPrice = settlement.settlementPrice;
         loan.payoff = payoff;
 
@@ -438,6 +456,7 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
     function _validateRequest(Params memory p, uint256 collateral, uint256 strike, uint64 expiry, uint256 principal)
         private
         view
+        returns (uint256 repayment)
     {
         require(collateral != 0 && principal != 0, ZeroAmount());
         uint256 term = expiry > block.timestamp ? expiry - block.timestamp : 0;
@@ -453,7 +472,7 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
         uint256 total = vault.outstandingPrincipal() + vault.reserved() + principal;
         require(total <= p.borrowCap, BorrowCapExceeded(total, p.borrowCap));
         uint256 cap = FloorMath.maxRepayment(FloorMath.floorValue(collateral, strike, priceScale), p.bufferBps);
-        uint256 repayment = FloorMath.repayment(principal, p.borrowRateBps, term);
+        repayment = FloorMath.repayment(principal, p.borrowRateBps, term);
         require(repayment <= cap, RepaymentAboveCap(repayment, cap));
     }
 

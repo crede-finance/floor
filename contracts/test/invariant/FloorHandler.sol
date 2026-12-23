@@ -6,6 +6,7 @@ import {IFloorVault} from "../../src/interfaces/IFloorVault.sol";
 import {IHedgeAttestor} from "../../src/interfaces/IHedgeAttestor.sol";
 import {IRelayedView} from "../../src/interfaces/IRelayedView.sol";
 import {FloorMath} from "../../src/libraries/FloorMath.sol";
+import {quoteLimits} from "../helpers/RequestLimits.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Test} from "forge-std/Test.sol";
@@ -363,12 +364,13 @@ contract FloorHandler is Test {
         uint256 principal,
         uint256 maxPremium
     ) internal {
-        uint256 borrowCap = MARKET.params().borrowCap;
+        IFloorMarket.Params memory p = MARKET.params();
+        IFloorMarket.RequestLimits memory limits = quoteLimits(p, principal, expiry);
         _give(COLLATERAL, borrower, collateral);
         uint256 balanceBefore = COLLATERAL.balanceOf(borrower);
         vm.startPrank(borrower);
         COLLATERAL.forceApprove(address(MARKET), collateral);
-        try MARKET.requestLoan(collateral, strike, expiry, principal, maxPremium) returns (uint256 id) {
+        try MARKET.requestLoan(collateral, strike, expiry, principal, maxPremium, limits) returns (uint256 id) {
             _ids.push(id);
             _lastRequestStatus[id] = IFloorMarket.RequestStatus.Pending;
             IFloorMarket.Request memory r = MARKET.getRequest(id);
@@ -377,7 +379,7 @@ contract FloorHandler is Test {
                 r.collateral != collateral || r.borrower != borrower
                     || COLLATERAL.balanceOf(borrower) + collateral != balanceBefore
             ) collateralMovementMismatch = true;
-            if (MARKET.outstandingPrincipal() + MARKET.reservedPrincipal() > borrowCap) {
+            if (MARKET.outstandingPrincipal() + MARKET.reservedPrincipal() > p.borrowCap) {
                 borrowCapBreached = true;
             }
         } catch {}

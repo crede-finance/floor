@@ -6,6 +6,7 @@ import {IFloorVault} from "../../src/interfaces/IFloorVault.sol";
 import {IHedgeAttestor} from "../../src/interfaces/IHedgeAttestor.sol";
 import {IRelayedView} from "../../src/interfaces/IRelayedView.sol";
 import {FloorMath} from "../../src/libraries/FloorMath.sol";
+import {quoteLimits} from "../helpers/RequestLimits.sol";
 import {FloorDeployment, FloorHandler, simulatedPurchaseId} from "./FloorHandler.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -58,6 +59,20 @@ abstract contract FloorInvariants is Test {
         assertEq(vault.totalAssets(), usdc.balanceOf(address(vault)) + vault.outstandingPrincipal(), "I1 totalAssets");
         assertEq(vault.outstandingPrincipal(), outstanding, "I1 vault outstanding");
         assertEq(market.outstandingPrincipal(), outstanding, "I1 market outstanding");
+    }
+
+    // Repayment and even resolution can precede hedge settlement. Rebuild the
+    // treasury's maximum payment independently of principal and loan status.
+    function invariant_maxUnsettledPayoff() public view {
+        uint256 maximum;
+        uint256[] memory ids = handler.ids();
+        for (uint256 i = 0; i < ids.length; ++i) {
+            IFloorMarket.Request memory r = market.getRequest(ids[i]);
+            if (r.status == IFloorMarket.RequestStatus.Funded && !market.getLoan(ids[i]).hedgeSettled) {
+                maximum += FloorMath.floorValue(r.collateral, r.strike, market.priceScale());
+            }
+        }
+        assertEq(market.maxUnsettledPayoff(), maximum, "unsettled treasury exposure");
     }
 
     function invariant_I2_collateralCustody() public view {
@@ -441,7 +456,8 @@ abstract contract FloorInvariants is Test {
         deal(address(collateral), borrower, amount);
         vm.startPrank(borrower);
         collateral.forceApprove(address(market), amount);
-        id = market.requestLoan(amount, 90e18, expiry, 8000 * unit, 20 * unit);
+        IFloorMarket.RequestLimits memory limits = quoteLimits(market.params(), 8000 * unit, expiry);
+        id = market.requestLoan(amount, 90e18, expiry, 8000 * unit, 20 * unit, limits);
         vm.stopPrank();
     }
 
