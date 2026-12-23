@@ -8,7 +8,7 @@ C ?=
 F ?=
 
 .PHONY: help setup build build-ci sizes test test-ci test-contract test-fn test-unit test-fuzz test-invariant \
-        gas snapshot coverage lint fmt fmt-check slither check anvil clean
+        gas snapshot snapshot-check coverage lint fmt fmt-check slither check anvil clean
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -51,8 +51,13 @@ test-invariant: ## Run only test/invariant
 gas: ## Gas report across the test suite
 	forge test --gas-report
 
+# A filtered test build can produce different optimized bytecode. Measure
+# the same clean, full test suite for both baseline generation and comparison.
 snapshot: ## Write .gas-snapshot
-	forge snapshot
+	FOUNDRY_PROFILE=default forge snapshot --force
+
+snapshot-check: ## Compare the clean default-profile suite with .gas-snapshot
+	FOUNDRY_PROFILE=default forge snapshot --force --check
 
 coverage: ## Line coverage summary (lcov.info is gitignored)
 	forge coverage --report summary --report lcov
@@ -69,8 +74,8 @@ lint: fmt-check ## Format check plus forge lint
 slither: ## Static analysis, pinned version via uvx (needs uv)
 	uvx --python 3.11 --from "slither-analyzer==$(SLITHER_VERSION)" slither .
 
-check: ## CI gate (ci.yml runs this target): fmt, lint, strict build, ci-profile tests, slither
-	$(MAKE) lint build-ci test-ci slither
+check: ## CI gate: fmt, lint, strict build, ci-profile tests, slither, gas snapshot
+	$(MAKE) lint build-ci test-ci slither snapshot-check
 
 anvil: ## Local anvil node; Cancun hardfork to match evm_version
 	anvil --host $(ANVIL_HOST) --port $(ANVIL_PORT) --hardfork cancun
