@@ -1167,26 +1167,44 @@ func TestFinalityRedactsStandaloneRPCUsername(t *testing.T) {
 	t.Parallel()
 	const username = "sample+account@provider/test"
 	for _, credentials := range []*url.Userinfo{url.User(username), url.UserPassword(username, ""), url.UserPassword(username, "sample-password")} {
-		clock := newFakeFinalityClock()
 		endpoint := "https://" + credentials.String() + "@rpc.example.test"
-		message := "quota exceeded for " + strings.Join([]string{username, url.User(username).String(), url.PathEscape(username), url.QueryEscape(username)}, " ")
-		reader := &fakeHeaderReader{chainID: big.NewInt(99801), clock: clock, ticks: []headerTick{{finalizedErr: errors.New(message)}}}
-		opts := finalityOptions{ChainID: 99801, RPCEndpoint: endpoint, RPCTimeout: time.Second, Duration: time.Second,
-			Interval: time.Second, CSVPath: filepath.Join(t.TempDir(), "sample.csv")}
-		var logs bytes.Buffer
-		logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{ReplaceAttr: redactRPC(endpoint)}))
-		summary, _, err := sampleFinality(t.Context(), reader, opts, clock, logger)
-		if err == nil || summary.RPCErrors != 1 {
-			t.Fatalf("expected one RPC failure, got %d: %v", summary.RPCErrors, err)
-		}
-		raw, err := os.ReadFile(opts.CSVPath)
+		assertRedactedRPCFailure(t, endpoint, username, url.User(username).String(), url.PathEscape(username), url.QueryEscape(username))
+	}
+}
+
+func TestFinalityRedactsStandaloneRPCPathCredentials(t *testing.T) {
+	t.Parallel()
+	for _, segment := range []string{"synthetic-key%3D", "synthetic-key%3d", "synthetic%2Fkey+with%20space%40provider%3D"} {
+		decoded, err := url.PathUnescape(segment)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for sink, output := range map[string]string{"log": logs.String(), "CSV": string(raw), "error": redactRPCError(endpoint, errors.New(message)).Error()} {
-			if strings.Contains(output, "account") || !strings.Contains(output, "quota exceeded") {
-				t.Errorf("%s leaked a username or lost the diagnostic", sink)
-			}
+		endpoint := "https://rpc.example.test/v2/" + segment
+		assertRedactedRPCFailure(t, endpoint, segment, decoded, url.PathEscape(decoded), url.QueryEscape(decoded))
+	}
+}
+
+func assertRedactedRPCFailure(t *testing.T, endpoint string, echoes ...string) {
+	t.Helper()
+	clock := newFakeFinalityClock()
+	message := "quota exceeded for " + strings.Join(echoes, " ") + " today"
+	want := "quota exceeded for" + strings.Repeat(" [REDACTED]", len(echoes)) + " today"
+	reader := &fakeHeaderReader{chainID: big.NewInt(99801), clock: clock, ticks: []headerTick{{finalizedErr: errors.New(message)}}}
+	opts := finalityOptions{ChainID: 99801, RPCEndpoint: endpoint, RPCTimeout: time.Second, Duration: time.Second,
+		Interval: time.Second, CSVPath: filepath.Join(t.TempDir(), "sample.csv")}
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{ReplaceAttr: redactRPC(endpoint)}))
+	summary, _, err := sampleFinality(t.Context(), reader, opts, clock, logger)
+	if err == nil || summary.RPCErrors != 1 {
+		t.Fatalf("expected one RPC failure, got %d: %v", summary.RPCErrors, err)
+	}
+	raw, err := os.ReadFile(opts.CSVPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for sink, output := range map[string]string{"log": logs.String(), "CSV": string(raw), "error": redactRPCError(endpoint, errors.New(message)).Error()} {
+		if !strings.Contains(output, want) {
+			t.Errorf("%s leaked a credential or lost the diagnostic", sink)
 		}
 	}
 }

@@ -83,7 +83,16 @@ func redactRPCString(endpoint, value string) string {
 		}
 	}
 	if len(parsed.Path) > 1 {
-		secrets = append(secrets, parsed.Path, parsed.EscapedPath())
+		escapedPath := parsed.EscapedPath()
+		secrets = append(secrets, parsed.Path, escapedPath)
+		// Split before decoding so an encoded slash stays inside the key.
+		// A provider may echo the original spelling or re-encode the key.
+		for segment := range strings.SplitSeq(escapedPath, "/") {
+			decoded, err := url.PathUnescape(segment)
+			if err == nil && len(decoded) >= 4 {
+				secrets = append(secrets, segment, decoded, url.PathEscape(decoded), url.QueryEscape(decoded))
+			}
+		}
 		for seg := range strings.SplitSeq(strings.Trim(parsed.Path, "/"), "/") {
 			if len(seg) >= 4 {
 				secrets = append(secrets, seg)
