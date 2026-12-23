@@ -38,8 +38,8 @@ var ErrQuoteExpired = errors.New("purchase quote expired before execution")
 //
 // The contract lets a borrower pick any expiry, because the venue's listing calendar is not something a contract
 // can know. Alignment is therefore enforced here: the hedge keeper turns this error into rejectRequest, which
-// returns the borrower's collateral. A simulated venue must apply the listing rule of the venue it stands in for
-// and return this error too, otherwise testnet would fund loans that no real venue could hedge.
+// releases the borrower's collateral for claim. SIM checks the equity expiry clock. A real adapter must
+// match the exact listed instrument, including any exceptions to the normal schedule.
 var ErrExpiryNotListed = errors.New("venue lists no option at the requested expiry")
 
 // PurchaseID is the client order key for one on-chain request. It is independent of quote and instrument details.

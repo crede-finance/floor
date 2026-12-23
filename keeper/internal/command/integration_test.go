@@ -1031,7 +1031,10 @@ func (f *anvilFixture) deploy(t *testing.T) (config, *bindings.FloorMarket, comm
 	f.invoke(t, f.owner, collateral, "MockTokenizedStock", "mint", f.borrower, priceUnits(10))
 	f.send(t, f.borrower, collateral, token.PackApprove(f.market, priceUnits(10)))
 	date := time.Now().UTC().Add(4 * 24 * time.Hour)
-	expiry := time.Date(date.Year(), date.Month(), date.Day(), 20, 0, 0, 0, time.UTC)
+	expiry, err := venue.SimulatedEquityExpiry("NVDA", date)
+	if err != nil {
+		t.Fatal(err)
+	}
 	f.expiry = uint64(expiry.Unix())
 	dbPath := filepath.Join(f.dir, "floor.bolt")
 	f.db = store.New(dbPath)

@@ -46,7 +46,7 @@ func (h relayHistory) Spot(_ context.Context, _ common.Address, _ string) (*big.
 func TestSimulatedExecutionAndPinnedSettlement(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	expiry := time.Date(2026, 11, 20, 20, 0, 0, 0, time.UTC)
+	expiry := time.Date(2026, 11, 20, 21, 0, 0, 0, time.UTC)
 	now := expiry.Add(-time.Hour)
 	first, second := common.Address{1}, common.Address{2}
 	history := &relayHistory{observations: map[common.Address][]Observation{
@@ -117,7 +117,7 @@ func TestSimulatedExecutionAndPinnedSettlement(t *testing.T) {
 func TestSimulatedInFlightOrderExpiresBeforeDurableExecution(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	expiry := time.Date(2026, 11, 20, 20, 0, 0, 0, time.UTC)
+	expiry := time.Date(2026, 11, 20, 21, 0, 0, 0, time.UTC)
 	deadline := expiry.Add(-time.Hour)
 	var expired atomic.Bool
 	db := store.New(filepath.Join(t.TempDir(), "floor.bolt"))
@@ -189,7 +189,7 @@ func TestSimulatedVenueRejectsStoredFillForAnotherPurchase(t *testing.T) {
 func TestExpiredQuoteDoesNotTombstonePurchaseBeforeFundingCutoff(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	expiry := time.Date(2026, 11, 20, 20, 0, 0, 0, time.UTC)
+	expiry := time.Date(2026, 11, 20, 21, 0, 0, 0, time.UTC)
 	now := expiry.Add(-time.Hour)
 	cutoff := now.Add(time.Minute)
 	id := PurchaseID{1}
@@ -211,7 +211,7 @@ func TestExpiredQuoteDoesNotTombstonePurchaseBeforeFundingCutoff(t *testing.T) {
 func TestRetriedQuoteKeepsPricingRelayAfterRestart(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	expiry := time.Date(2026, 11, 20, 20, 0, 0, 0, time.UTC)
+	expiry := time.Date(2026, 11, 20, 21, 0, 0, 0, time.UTC)
 	now := expiry.Add(-time.Hour)
 	first, second := common.Address{1}, common.Address{2}
 	spec := PutSpec{"NVDA", big.NewInt(90), expiry, big.NewInt(10)}
@@ -335,7 +335,7 @@ func TestSimulatedQuoteBlackScholesPricing(t *testing.T) {
 func TestSimulatedVenueRejectsUnlistedExpiries(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	base := time.Date(2026, 11, 20, 20, 0, 0, 0, time.UTC)
+	base := time.Date(2026, 11, 20, 21, 0, 0, 0, time.UTC)
 	now := base.Add(-2 * time.Hour)
 	v := SimulatedVenue{
 		Store:      store.New(filepath.Join(t.TempDir(), "floor.bolt")),
@@ -352,9 +352,9 @@ func TestSimulatedVenueRejectsUnlistedExpiries(t *testing.T) {
 		expiry time.Time
 	}{
 		{"wrong hour", time.Date(2026, 11, 20, 19, 0, 0, 0, time.UTC)},
-		{"nonzero minute", time.Date(2026, 11, 20, 20, 1, 0, 0, time.UTC)},
-		{"nonzero second", time.Date(2026, 11, 20, 20, 0, 1, 0, time.UTC)},
-		{"nonzero nanosecond", time.Date(2026, 11, 20, 20, 0, 0, 1, time.UTC)},
+		{"nonzero minute", time.Date(2026, 11, 20, 21, 1, 0, 0, time.UTC)},
+		{"nonzero second", time.Date(2026, 11, 20, 21, 0, 1, 0, time.UTC)},
+		{"nonzero nanosecond", time.Date(2026, 11, 20, 21, 0, 0, 1, time.UTC)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -371,7 +371,7 @@ func TestSimulatedVenueRejectsUnlistedExpiries(t *testing.T) {
 
 func TestSimulatedSettlementTieBreaksEqualTimestamps(t *testing.T) {
 	t.Parallel()
-	expiry := time.Date(2026, 11, 20, 20, 0, 0, 0, time.UTC)
+	expiry := time.Date(2026, 11, 20, 21, 0, 0, 0, time.UTC)
 	ts := expiry.Add(-10 * time.Second)
 	relay := common.Address{1}
 	for _, tc := range []struct {
@@ -438,7 +438,7 @@ func TestSimulatedSettlementTieBreaksEqualTimestamps(t *testing.T) {
 
 func TestSimulatedSettlementStrikeFallbackLogsOnce(t *testing.T) {
 	t.Parallel()
-	expiry := time.Date(2026, 11, 20, 20, 0, 0, 0, time.UTC)
+	expiry := time.Date(2026, 11, 20, 21, 0, 0, 0, time.UTC)
 	relay := common.Address{1}
 	for _, tc := range []struct {
 		name string
@@ -487,7 +487,7 @@ func TestSimulatedSettlementStrikeFallbackLogsOnce(t *testing.T) {
 func TestSimulatedVenueOpenRelays(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	expiry := time.Date(2026, 11, 20, 20, 0, 0, 0, time.UTC)
+	expiry := time.Date(2026, 11, 20, 21, 0, 0, 0, time.UTC)
 	now := expiry.Add(-time.Hour)
 	relayOpen1 := common.Address{1}
 	relayOpen2 := common.Address{2}

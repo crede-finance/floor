@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/big"
 	"time"
+	_ "time/tzdata" // Keep the New York schedule available in minimal keeper images.
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -59,9 +60,34 @@ var _ HedgeVenue = SimulatedVenue{}
 
 func (v SimulatedVenue) bucket() string { return "simulated-executions/" + v.Scope }
 
+var newYork, newYorkErr = time.LoadLocation("America/New_York")
+
+// SimulatedEquityExpiry models the closing time for a UTC calendar date.
+// Only the venue's exact instrument timestamp can establish a real listing.
+func SimulatedEquityExpiry(underlying string, day time.Time) (time.Time, error) {
+	if newYorkErr != nil {
+		return time.Time{}, fmt.Errorf("load simulated expiry timezone: %w", newYorkErr)
+	}
+	day = day.UTC()
+	year, month, date := day.Date()
+	// NVDA puts already listed at the schedule change retained 20:00 UTC.
+	// Verified against Hypercall's active and settled instruments on 2026-12-17.
+	if underlying == "NVDA" && year == 2026 {
+		switch day.Format(time.DateOnly) {
+		case "2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06",
+			"2026-11-13", "2026-11-27", "2026-12-25":
+			return time.Date(year, month, date, 20, 0, 0, 0, time.UTC), nil
+		}
+	}
+	return time.Date(year, month, date, 16, 0, 0, 0, newYork).UTC(), nil
+}
+
 func checkPut(spec PutSpec) error {
-	hour, minute, second := spec.Expiry.UTC().Clock()
-	if hour != 20 || minute != 0 || second != 0 || spec.Expiry.Nanosecond() != 0 {
+	expiry, err := SimulatedEquityExpiry(spec.Underlying, spec.Expiry)
+	if err != nil {
+		return err
+	}
+	if !spec.Expiry.Equal(expiry) {
 		return ErrExpiryNotListed
 	}
 	if spec.Underlying == "" || spec.Strike == nil || spec.Strike.Sign() <= 0 ||
