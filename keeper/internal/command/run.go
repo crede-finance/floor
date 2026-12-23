@@ -231,7 +231,7 @@ func checkFinality(ctx context.Context, cfg config, logger *slog.Logger) error {
 }
 
 type finalityReader interface {
-	FinalityWindow(context.Context) (uint64, uint64, error)
+	ObserveFinality(context.Context) (chain.FinalityObservation, error)
 }
 
 func (c config) executionBudget() time.Duration {
@@ -239,14 +239,15 @@ func (c config) executionBudget() time.Duration {
 }
 
 func reportFinality(ctx context.Context, client finalityReader, logger *slog.Logger, budget time.Duration) error {
-	lag, window, err := client.FinalityWindow(ctx)
+	sample, err := client.ObserveFinality(ctx)
 	if err != nil {
 		return fmt.Errorf("measure deployment finality: %w", err)
 	}
 	seconds := nonnegativeUint64(ceilDurationSeconds(budget))
-	logger.Info("observed market finality window", "finality_lag_seconds", lag, "request_timeout_seconds", window, "execution_budget_seconds", seconds)
-	if lag >= window || window-lag <= seconds {
-		return errors.New("observed finality lag plus execution budget reaches or exceeds the market funding window")
+	logger.Info("observed market finality window", "finality_lag_seconds", sample.TimestampLag, "funding_age_seconds", sample.FundingAge,
+		"request_timeout_seconds", sample.RequestTimeout, "execution_budget_seconds", seconds)
+	if sample.FundingAge >= sample.RequestTimeout || sample.RequestTimeout-sample.FundingAge <= seconds {
+		return errors.New("observed funding age plus execution budget reaches or exceeds the market funding window")
 	}
 	return nil
 }

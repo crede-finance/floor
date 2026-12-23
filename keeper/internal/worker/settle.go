@@ -179,18 +179,15 @@ func (s Settle) settle(ctx context.Context, finalized *types.Header, event chain
 	return nil
 }
 
-// maxHostLead permits idle-block recovery with a short bound on the host-derived time.
-const maxHostLead = 60
-
 func signatureBase(head *types.Header, now func() time.Time) (uint64, error) {
 	if now == nil {
 		now = time.Now
 	}
-	host := nonnegativeSeconds(now().Unix())
-	if host > head.Time && host-head.Time > maxHostLead {
-		return 0, fmt.Errorf("host clock is %d seconds ahead of the chain head (limit %d)", host-head.Time, maxHostLead)
+	base, err := chain.SigningTime(head, now())
+	if err != nil {
+		return 0, fmt.Errorf("check signing time: %w", err)
 	}
-	return max(head.Time, host), nil
+	return base, nil
 }
 
 func nonnegativeSeconds(seconds int64) uint64 {

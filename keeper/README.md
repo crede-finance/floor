@@ -144,12 +144,16 @@ measures the crossing without verifying the intervening block hash.
 - `window_within_contract_bounds` checks the maximum-based estimate against 30 seconds to one
   hour inclusive and strictly below the configured minimum term. `window_valid` also requires a
   completed run, a recent successful sample and no unfinished wait known to consume the proposed
-  window with the budget. No completed waits means no recommendation. Interruption produces
+  window with the budget. If any consistent sample puts the host more than 60 whole seconds ahead
+  of the latest block, the run stays invalid even after the RPC recovers. The CSV and statistics
+  retain those observations. No completed waits means no recommendation. Interruption produces
   partial JSON. Check the exit code, failures and gaps as well as both flags.
 - After deployment, set `FLOOR_KEEPER_CONFIG` to the market configuration and run
-  `keeper/bin/hedgekeeper --check-finality`. This checks that the current timestamp lag plus
-  the execution budget is strictly below the deployed timeout. A single passing sample cannot
-  establish reliable funding. The testnet startup check warns on failure and keeps recovery running.
+  `keeper/bin/hedgekeeper --check-finality`. This enforces the same 60-second signing limit and
+  checks the finalized block's age on the later of the host and latest-block clocks. That age plus
+  the execution budget must be strictly below the deployed timeout. The command also reports the
+  raw timestamp lag. A single passing sample cannot establish reliable funding. The testnet startup
+  check warns on failure and keeps recovery running.
 
 ### Purchase and cancellation deadlines
 

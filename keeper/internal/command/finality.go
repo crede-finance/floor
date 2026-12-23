@@ -286,6 +286,7 @@ func sampleFinality(ctx context.Context, reader finalityHeaderReader, opts final
 		fundingAges      []float64
 		fundingClock     time.Time
 		stalenessSamples []float64
+		staleHeadErr     error
 		csvErr           error
 	)
 	tracked := make(map[uint64]trackedBlock)
@@ -381,6 +382,11 @@ func sampleFinality(ctx context.Context, reader finalityHeaderReader, opts final
 			stalenessSec := sampleNow.Sub(chain.BlockTime(latest)).Seconds()
 			lagSamples = append(lagSamples, lagSec)
 			stalenessSamples = append(stalenessSamples, stalenessSec)
+			// Keep the timing evidence even if the keeper could not sign.
+			// A later fresh block cannot erase an observed stall.
+			if staleHeadErr == nil {
+				_, staleHeadErr = chain.SigningTime(latest, sampleNow)
+			}
 
 			// A batch crossing a sampled height gives a timing proxy, not a
 			// canonical log check. At an exact match we can detect displacement.
@@ -456,6 +462,8 @@ func sampleFinality(ctx context.Context, reader finalityHeaderReader, opts final
 		winErr = errors.New("incomplete finality measurement")
 	case boundsErr != nil:
 		// Keep the contract error even if the sample also ended in a stall.
+	case staleHeadErr != nil:
+		winErr = staleHeadErr
 	case endedAt.Sub(lastSuccessAt) > 3*opts.Interval:
 		winErr = errors.New("finality measurement ended in a sampling gap")
 	case unfinishedWait > 0 && unfinishedWait+float64(ceilDurationSeconds(opts.ExecutionBudget)) >= float64(*recMax):

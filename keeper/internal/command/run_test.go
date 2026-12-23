@@ -365,12 +365,12 @@ func TestRunRejectsTestnetWithoutAllowTestnet(t *testing.T) {
 }
 
 type stubFinalityReader struct {
-	lag, window uint64
-	err         error
+	lag, window, hostLead uint64
+	err                   error
 }
 
-func (s stubFinalityReader) FinalityWindow(context.Context) (uint64, uint64, error) {
-	return s.lag, s.window, s.err
+func (s stubFinalityReader) ObserveFinality(context.Context) (chain.FinalityObservation, error) {
+	return chain.FinalityObservation{TimestampLag: s.lag, FundingAge: s.lag + s.hostLead, RequestTimeout: s.window}, s.err
 }
 
 func TestReportFinality(t *testing.T) {
@@ -385,6 +385,8 @@ func TestReportFinality(t *testing.T) {
 		{"lag below window passes", stubFinalityReader{lag: 30, window: 120}, nil, false},
 		{"lag leaves just over the execution budget", stubFinalityReader{lag: 52, window: 120}, nil, false},
 		{"lag consumes execution budget", stubFinalityReader{lag: 53, window: 120}, nil, true},
+		{"host leaves just over the execution budget", stubFinalityReader{lag: 30, hostLead: 22, window: 120}, nil, false},
+		{"host consumes remaining budget", stubFinalityReader{lag: 30, hostLead: 23, window: 120}, nil, true},
 		{"lag equal to window fails", stubFinalityReader{lag: 120, window: 120}, nil, true},
 		{"lag above window fails", stubFinalityReader{lag: 121, window: 120}, nil, true},
 		{"reader error propagates", stubFinalityReader{err: readerErr}, readerErr, true},

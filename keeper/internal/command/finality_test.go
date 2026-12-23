@@ -1123,3 +1123,41 @@ func TestSamplerRejectsAdjacentFork(t *testing.T) {
 	}
 	assertFloatPtr(t, "TTF", summary.TimeToFinalitySeconds.Max, 10)
 }
+
+func TestSamplerRejectsFrozenFinalHead(t *testing.T) {
+	t.Parallel()
+	clock := newFakeFinalityClock()
+	base := nonnegativeUint64(clock.Now().Unix())
+	first := nextTick(makeHeader(1, base-1), base)
+	// One fast crossing, then the RPC repeats the same already-final block.
+	reader := &fakeHeaderReader{chainID: big.NewInt(99801), clock: clock, ticks: []headerTick{
+		first, {finalized: first.latest, latest: first.latest},
+	}}
+	opts := finalityOptions{ChainID: 99801, RPCTimeout: time.Second, Duration: 10 * time.Minute,
+		Interval: 5 * time.Second, ExecutionBudget: 67 * time.Second, MinTerm: 72 * time.Hour}
+	summary, _, err := sampleFinality(t.Context(), reader, opts, clock, nil)
+	if err == nil || summary.WindowValid || !summary.WindowWithinContractBounds || !strings.Contains(summary.WindowError, "host clock") {
+		t.Fatalf("frozen head: valid=%t, error=%v", summary.WindowValid, err)
+	}
+	assertFloatPtr(t, "observed age", summary.HeadStalenessSeconds.Max, 595)
+}
+
+func TestSamplerAppliesSigningLimitEvenAfterRecovery(t *testing.T) {
+	t.Parallel()
+	for _, lead := range []int64{60, 61} {
+		clock := newFakeFinalityClock()
+		base := nonnegativeUint64(clock.Now().Unix())
+		first := nextTick(makeHeader(1, base-1), base)
+		interval := time.Duration(lead) * time.Second
+		reader := &fakeHeaderReader{chainID: big.NewInt(99801), clock: clock, ticks: []headerTick{
+			first, {finalized: first.latest, latest: first.latest}, nextTick(first.latest, base+2*nonnegativeUint64(lead)),
+		}}
+		opts := finalityOptions{ChainID: 99801, RPCTimeout: time.Second, Duration: 3 * interval,
+			Interval: interval, ExecutionBudget: 67 * time.Second, MinTerm: 72 * time.Hour}
+		summary, _, err := sampleFinality(t.Context(), reader, opts, clock, nil)
+		wantValid := lead == 60
+		if !summary.Completed || !summary.WindowWithinContractBounds || summary.WindowValid != wantValid || (err == nil) != wantValid {
+			t.Errorf("lead %ds before recovery: valid=%t err=%v", lead, summary.WindowValid, err)
+		}
+	}
+}

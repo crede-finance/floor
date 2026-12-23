@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math/big"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,9 +41,8 @@ func (*headPairRPC) GetTransactionCount(common.Address, rpc.BlockNumberOrHash) h
 	return 1
 }
 
-func TestConflictingHeadsDoNotAuthorizeOrPruneNonces(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
+func newHeadPairClient(t *testing.T) (*Client, *headPairRPC) {
+	t.Helper()
 	abi, err := bindings.FloorMarketMetaData.ParseABI()
 	if err != nil {
 		t.Fatal(err)
@@ -53,21 +53,50 @@ func TestConflictingHeadsDoNotAuthorizeOrPruneNonces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	creation := &types.Header{Number: big.NewInt(1), Difficulty: big.NewInt(1), Time: 100}
-	latest := &types.Header{Number: big.NewInt(2), Difficulty: big.NewInt(1), Time: 101, ParentHash: creation.Hash()}
+	now := uint64(max(0, time.Now().Unix()))
+	creation := &types.Header{Number: big.NewInt(1), Difficulty: big.NewInt(1), Time: now - 120}
+	latest := &types.Header{Number: big.NewInt(2), Difficulty: big.NewInt(1), Time: now, ParentHash: creation.Hash()}
 	backend := &headPairRPC{creation: creation, latest: latest, finalized: types.CopyHeader(latest), params: params}
-	backend.finalized.Root = common.Hash{1}
 	server := rpc.NewServer()
-	defer server.Stop()
+	t.Cleanup(server.Stop)
 	if err := server.RegisterName("eth", backend); err != nil {
 		t.Fatal(err)
 	}
 	c := &Client{RPC: ethclient.NewClient(rpc.DialInProc(server)), ChainID: big.NewInt(99801),
 		Market: common.Address{1}, marketABI: bindings.NewFloorMarket(), timeout: time.Second,
 		anchor: deploymentAnchor{Block: 1, Hash: creation.Hash()}, store: store.New(filepath.Join(t.TempDir(), "floor.bolt"))}
-	defer c.RPC.Close()
+	t.Cleanup(c.RPC.Close)
 	c.marketBound = c.marketABI.Instance(c.RPC, c.Market)
 	c.Scope = c.scopePrefix() + c.genesis.Hex() + "/" + c.anchor.Hash.Hex()
+	return c, backend
+}
+
+func TestFinalityObservationUsesBothClocks(t *testing.T) {
+	t.Parallel()
+	c, backend := newHeadPairClient(t)
+	now := backend.latest.Time
+	backend.finalized.Time = now - 53
+	backend.latest = &types.Header{Number: big.NewInt(3), Difficulty: big.NewInt(1), Time: now - 23, ParentHash: backend.finalized.Hash()}
+	sample, err := c.ObserveFinality(t.Context())
+	if err != nil || sample.TimestampLag != 30 || sample.FundingAge < 53 || sample.RequestTimeout != 1200 {
+		t.Fatalf("host ahead of latest: sample=%+v err=%v", sample, err)
+	}
+	if lag, _, err := c.FinalityWindow(t.Context()); err != nil || lag != 30 {
+		t.Fatalf("monitoring must keep the raw lag: lag=%d err=%v", lag, err)
+	}
+	backend.latest.Time = now - 61
+	backend.finalized = types.CopyHeader(backend.latest)
+	if _, err := c.ObserveFinality(t.Context()); err == nil || !strings.Contains(err.Error(), "host clock") {
+		t.Fatalf("preflight on a frozen RPC with zero timestamp lag: %v", err)
+	}
+}
+
+func TestConflictingHeadsDoNotAuthorizeOrPruneNonces(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, backend := newHeadPairClient(t)
+	latest := backend.latest
+	backend.finalized.Root = common.Hash{1}
 	key, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)

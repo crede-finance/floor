@@ -221,24 +221,57 @@ func CheckHeadPair(latest, finalized *types.Header) error {
 	return nil
 }
 
-// FinalityWindow compares the market's current request timeout with the RPC's observed finality lag in seconds.
+// SigningTime uses the later of host and chain time, allowing short idle
+// periods. A head too old to sign against cannot validate a funding window.
+func SigningTime(head *types.Header, now time.Time) (uint64, error) {
+	const maxHostLead = 60
+	host := uint64(max(0, now.Unix()))
+	if host > head.Time && host-head.Time > maxHostLead {
+		return 0, fmt.Errorf("host clock is %d seconds ahead of the chain head (limit %d)", host-head.Time, maxHostLead)
+	}
+	return max(head.Time, host), nil
+}
+
+// FinalityObservation separates the RPC timestamp lag used for monitoring
+// from the age of the finalized block on the keeper's funding clock.
+type FinalityObservation struct {
+	TimestampLag   uint64
+	FundingAge     uint64
+	RequestTimeout uint64
+}
+
+// FinalityWindow returns the raw timestamp lag and market timeout in seconds for monitoring.
 func (c *Client) FinalityWindow(ctx context.Context) (lag, window uint64, err error) {
+	sample, err := c.ObserveFinality(ctx)
+	return sample.TimestampLag, sample.RequestTimeout, err
+}
+
+// ObserveFinality reads the deployed timeout at the same head used for both clocks.
+func (c *Client) ObserveFinality(ctx context.Context) (FinalityObservation, error) {
 	finalized, err := c.Finalized(ctx)
 	if err != nil {
-		return 0, 0, err
+		return FinalityObservation{}, err
 	}
 	head, err := c.Head(ctx)
 	if err != nil {
-		return 0, 0, err
+		return FinalityObservation{}, err
 	}
 	if err := CheckHeadPair(head, finalized); err != nil {
-		return 0, 0, err
+		return FinalityObservation{}, err
 	}
 	params, err := read(ctx, c, c.marketBound, head, c.marketABI.PackParams(), c.marketABI.UnpackParams)
 	if err != nil {
-		return 0, 0, err
+		return FinalityObservation{}, err
 	}
-	return head.Time - finalized.Time, params.RequestTimeout, nil
+	base, err := SigningTime(head, time.Now())
+	if err != nil {
+		return FinalityObservation{}, err
+	}
+	return FinalityObservation{
+		TimestampLag:   head.Time - finalized.Time,
+		FundingAge:     base - finalized.Time,
+		RequestTimeout: params.RequestTimeout,
+	}, nil
 }
 
 // Canonical verifies the exact finalized event block, including across retries of a purchase.
