@@ -140,6 +140,12 @@ func makeHeader(number, timestamp uint64, extra ...byte) *types.Header {
 	}
 }
 
+func nextTick(parent *types.Header, timestamp uint64, extra ...byte) headerTick {
+	head := makeHeader(parent.Number.Uint64()+1, timestamp, extra...)
+	head.ParentHash = parent.Hash()
+	return headerTick{finalized: parent, latest: head}
+}
+
 func assertFloatPtr(t *testing.T, name string, got *float64, want float64) {
 	t.Helper()
 	if got == nil {
@@ -195,7 +201,7 @@ func TestFinalitySamplerCountsHeadBehindFinalizedAsAnomaly(t *testing.T) {
 			// Anomaly 1: latest block number behind finalized block number (and would falsely resolve #10 if applied).
 			{finalized: makeHeader(12, base+5), latest: makeHeader(11, base+5)},
 			// Anomaly 2: latest block timestamp behind finalized block timestamp.
-			{finalized: makeHeader(12, base+15), latest: makeHeader(13, base+10)},
+			nextTick(makeHeader(12, base+15), base+10),
 			// Healthy tick 3 (at base+15): block 10 finally resolves cleanly with TTF = 15s.
 			{finalized: makeHeader(10, base), latest: makeHeader(14, base+15)},
 		},
@@ -237,12 +243,13 @@ func TestFinalitySamplerRejectsConflictingHeadsAtOneHeight(t *testing.T) {
 	t.Parallel()
 	clock := newFakeFinalityClock()
 	base := nonnegativeUint64(clock.Now().Unix())
+	first := nextTick(makeHeader(9, base), base, 1)
 	reader := &fakeHeaderReader{chainID: big.NewInt(99801), clock: clock, ticks: []headerTick{
-		{finalized: makeHeader(9, base), latest: makeHeader(10, base, 1)},
+		first,
 		// If trusted, each of these pairs would resolve the tracked height too early.
-		{finalized: makeHeader(10, base, 1), latest: makeHeader(10, base, 2)},
-		{finalized: makeHeader(10, base, 1), latest: makeHeader(10, base+1, 1)},
-		{finalized: makeHeader(10, base, 1), latest: makeHeader(10, base, 1)},
+		{finalized: first.latest, latest: nextTick(first.finalized, base, 2).latest},
+		{finalized: first.latest, latest: nextTick(first.finalized, base+1, 1).latest},
+		{finalized: first.latest, latest: first.latest},
 	}}
 	opts := finalityOptions{
 		ChainID: 99801, RPCTimeout: time.Second, Duration: 20 * time.Second, Interval: 5 * time.Second,
@@ -448,12 +455,12 @@ func TestFinalitySamplerTracksBlocksForTimeToFinality(t *testing.T) {
 	// Verify signed negative TTF is preserved and counted in negative_count rather than clamped.
 	clock2 := newFakeFinalityClock()
 	base2 := nonnegativeUint64(clock2.Now().Unix())
+	first := nextTick(makeHeader(1, base2), base2+8)
 	reader2 := &fakeHeaderReader{
 		chainID: big.NewInt(99801),
 		clock:   clock2,
 		ticks: []headerTick{
-			{finalized: makeHeader(1, base2), latest: makeHeader(2, base2+8)},
-			{finalized: makeHeader(2, base2+8), latest: makeHeader(3, base2+10)},
+			first, nextTick(first.latest, base2+10),
 		},
 	}
 	opts2 := opts
@@ -1001,15 +1008,16 @@ func TestFinalitySamplerCannotEndorseWindowExceededByUnfinishedWait(t *testing.T
 			base := nonnegativeUint64(clock.Now().Unix())
 			// A five-second completion would suggest 120s. The next height
 			// has already waited 65s before the last good sample.
-			ticks := []headerTick{{finalized: makeHeader(1, base-1), latest: makeHeader(2, base)}}
-			for i := uint64(1); i <= 14; i++ {
-				ticks = append(ticks, headerTick{finalized: makeHeader(2, base), latest: makeHeader(2+i, base+i*5)})
+			first := nextTick(makeHeader(1, base-1), base)
+			ticks := []headerTick{first, nextTick(first.latest, base+5)}
+			for i := uint64(2); i <= 14; i++ {
+				ticks = append(ticks, headerTick{finalized: first.latest, latest: makeHeader(2+i, base+i*5)})
 			}
 			if gap {
 				for range 3 {
 					ticks = append(ticks, headerTick{finalizedErr: errors.New("offline")})
 				}
-				ticks = append(ticks, headerTick{finalized: makeHeader(18, base+85), latest: makeHeader(19, base+90)})
+				ticks = append(ticks, nextTick(makeHeader(18, base+85), base+90))
 			}
 			reader := &fakeHeaderReader{chainID: big.NewInt(99801), ticks: ticks, clock: clock}
 			opts := finalityOptions{
@@ -1033,7 +1041,7 @@ func TestFinalitySamplerSkipsKnownDisplacedHeadAndCountsAlreadyFinalCSV(t *testi
 	clock := newFakeFinalityClock()
 	base := nonnegativeUint64(clock.Now().Unix())
 	reader := &fakeHeaderReader{chainID: big.NewInt(99801), clock: clock, ticks: []headerTick{
-		{finalized: makeHeader(1, base-2), latest: makeHeader(2, base, 1)},
+		nextTick(makeHeader(1, base-2), base, 1),
 		{finalized: makeHeader(2, base+4, 2), latest: makeHeader(2, base+4, 2)},
 		{finalized: makeHeader(3, base+9), latest: makeHeader(3, base+9)},
 	}}
@@ -1061,9 +1069,9 @@ func TestFinalitySamplerRejectsTerminalRPCOutage(t *testing.T) {
 	t.Parallel()
 	clock := newFakeFinalityClock()
 	base := nonnegativeUint64(clock.Now().Unix())
+	first := nextTick(makeHeader(1, base), base)
 	reader := &fakeHeaderReader{chainID: big.NewInt(99801), clock: clock, ticks: []headerTick{
-		{finalized: makeHeader(1, base), latest: makeHeader(2, base)},
-		{finalized: makeHeader(2, base), latest: makeHeader(3, base+5)},
+		first, nextTick(first.latest, base+5),
 		{finalizedErr: errors.New("offline")},
 	}}
 	opts := finalityOptions{ChainID: 99801, RPCTimeout: time.Second, Duration: 30 * time.Second,
@@ -1078,9 +1086,9 @@ func TestRecommendationUsesLaterClockAndPreservesWallTime(t *testing.T) {
 	t.Parallel()
 	clock := newFakeFinalityClock()
 	base := nonnegativeUint64(clock.Now().Unix())
+	first := nextTick(makeHeader(1, base-1), base)
 	reader := &fakeHeaderReader{chainID: big.NewInt(99801), clock: clock, ticks: []headerTick{
-		{finalized: makeHeader(1, base-1), latest: makeHeader(2, base)},
-		{finalized: makeHeader(2, base), latest: makeHeader(3, base+55)},
+		first, nextTick(first.latest, base+55),
 	}}
 	opts := finalityOptions{ChainID: 99801, RPCTimeout: time.Second, Duration: 10 * time.Second,
 		Interval: 5 * time.Second, ExecutionBudget: 67 * time.Second, MinTerm: 72 * time.Hour}
@@ -1095,4 +1103,23 @@ func TestRecommendationUsesLaterClockAndPreservesWallTime(t *testing.T) {
 	if recommendation := summary.RecommendedRequestTimeoutSeconds; recommendation == nil || *recommendation != 180 {
 		t.Fatalf("recommendation ignores chain age: %+v", summary)
 	}
+}
+
+func TestSamplerRejectsAdjacentFork(t *testing.T) {
+	t.Parallel()
+	clock := newFakeFinalityClock()
+	base := nonnegativeUint64(clock.Now().Unix())
+	first := nextTick(makeHeader(1, base-1), base)
+	conflict := nextTick(first.latest, base+5)
+	conflict.latest.ParentHash = common.Hash{1}
+	reader := &fakeHeaderReader{chainID: big.NewInt(99801), clock: clock, ticks: []headerTick{
+		first, conflict, nextTick(first.latest, base+10),
+	}}
+	opts := finalityOptions{ChainID: 99801, RPCTimeout: time.Second, Duration: 15 * time.Second,
+		Interval: 5 * time.Second, ExecutionBudget: 67 * time.Second, MinTerm: 72 * time.Hour}
+	summary, _, err := sampleFinality(t.Context(), reader, opts, clock, nil)
+	if err != nil || summary.Anomalies != 1 || summary.SamplesSucceeded != 2 {
+		t.Fatalf("adjacent fork: anomalies=%d succeeded=%d err=%v", summary.Anomalies, summary.SamplesSucceeded, err)
+	}
+	assertFloatPtr(t, "TTF", summary.TimeToFinalitySeconds.Max, 10)
 }

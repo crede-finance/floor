@@ -124,10 +124,11 @@ FLOOR_KEEPER_CONFIG= keeper/bin/hedgekeeper --measure-finality \
   --duration 1h --interval 5s --min-term 72h --csv research/data/new-finality.csv
 ```
 
-An RPC response can show different blocks with the same timestamp. At the same height, however,
-latest and finalized must agree on the block hash. If the heads conflict, the keeper defers decisions
-that depend on that pair and keeps outstanding work for reconciliation. A consistent pair alone
-cannot prove that a particular request finalized.
+Different blocks can have the same timestamp. At the same height, latest and finalized must agree
+on the block hash. One block apart, the latest block must name the finalized block as its parent.
+Across a larger gap, the two headers alone cannot establish ancestry. If the heads conflict, the
+keeper defers decisions that depend on that pair and keeps outstanding work for reconciliation.
+The keeper verifies the original request block separately before a purchase.
 
 The sampler checks the chain ID and gives each RPC call its own timeout. The CSV records each
 attempt, redacted errors, gap markers and both header hashes on successful reads. JSON on stdout

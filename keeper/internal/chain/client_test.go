@@ -90,6 +90,23 @@ func TestConflictingHeadsDoNotAuthorizeOrPruneNonces(t *testing.T) {
 	if _, found, err := store.Read[pendingTransaction](ctx, c.store, bucket, nonceKey(0)); err != nil || !found {
 		t.Fatalf("journal lost before confirmation: found=%t err=%v", found, err)
 	}
+	// A successor from another fork has the expected height and timestamp.
+	// Its parent is the only evidence that the two RPC views disagree.
+	successor := &types.Header{Number: big.NewInt(3), Difficulty: big.NewInt(1), Time: latest.Time, ParentHash: latest.Hash()}
+	backend.latest = successor
+	if _, _, err := c.FinalityWindow(ctx); !errors.Is(err, ErrInconsistentHeads) {
+		t.Errorf("preflight accepted conflicting parent: %v", err)
+	}
+	if _, err := c.checkPredecessors(ctx, sender, 1, 1, backend.latest); !errors.Is(err, ErrInconsistentHeads) {
+		t.Errorf("successor accepted conflicting parent: %v", err)
+	}
+	if err := c.resume(ctx, key); !errors.Is(err, ErrInconsistentHeads) {
+		t.Errorf("recovery accepted conflicting parent: %v", err)
+	}
+	if _, found, err := store.Read[pendingTransaction](ctx, c.store, bucket, nonceKey(0)); err != nil || !found {
+		t.Fatalf("journal lost on parent mismatch: found=%t err=%v", found, err)
+	}
+	backend.latest = latest
 	backend.finalized = types.CopyHeader(latest)
 	backend.finalized.Time++
 	if _, _, err := c.FinalityWindow(ctx); !errors.Is(err, ErrInconsistentHeads) {
@@ -99,6 +116,7 @@ func TestConflictingHeadsDoNotAuthorizeOrPruneNonces(t *testing.T) {
 	if lag, window, err := c.FinalityWindow(ctx); err != nil || lag != 0 || window != 1200 {
 		t.Fatalf("consistent heads: lag=%d window=%d err=%v", lag, window, err)
 	}
+	backend.latest = successor
 	if err := c.resume(ctx, key); err != nil {
 		t.Fatal(err)
 	}

@@ -205,16 +205,18 @@ func (c *Client) Finalized(ctx context.Context) (*types.Header, error) {
 // ErrInconsistentHeads signals that the two RPC views cannot be used together.
 var ErrInconsistentHeads = errors.New("inconsistent RPC heads")
 
-// CheckHeadPair verifies that the latest and finalized RPC observations can
-// coexist. Different blocks can share a second, but a finalized height has
-// only one canonical hash. This does not prove ancestry across a height gap.
+// CheckHeadPair rejects contradictions visible in the two RPC headers.
+// Only equal and adjacent heights allow a direct ancestry check.
 func CheckHeadPair(latest, finalized *types.Header) error {
-	order := latest.Number.Cmp(finalized.Number)
-	if order == 0 && latest.Hash() != finalized.Hash() {
+	distance := new(big.Int).Sub(latest.Number, finalized.Number)
+	if distance.Sign() == 0 && latest.Hash() != finalized.Hash() {
 		return fmt.Errorf("%w: latest and finalized hashes disagree at block %s", ErrInconsistentHeads, latest.Number)
 	}
-	if order < 0 || latest.Time < finalized.Time {
+	if distance.Sign() < 0 || latest.Time < finalized.Time {
 		return fmt.Errorf("%w: latest head is older than its finalized head", ErrInconsistentHeads)
+	}
+	if distance.Cmp(common.Big1) == 0 && latest.ParentHash != finalized.Hash() {
+		return fmt.Errorf("%w: latest parent hash differs from finalized block %s", ErrInconsistentHeads, finalized.Number)
 	}
 	return nil
 }

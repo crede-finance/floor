@@ -429,7 +429,7 @@ func TestPendingPurchaseReconcilesAfterFundingWindow(t *testing.T) {
 	// The last execution belongs to this request even though it was reported after the deadline.
 	trade.lookupErr = nil
 	trade.fill.FilledAt = trade.deadline.Add(-time.Second)
-	market.finalized.Time = cutoff + 1
+	market.setHeadTimes(market.head.Time, cutoff+1)
 	if err := h.handle(ctx, market.finalized, event); err != nil {
 		t.Fatal(err)
 	}
@@ -479,6 +479,7 @@ func hedgeFixture(t *testing.T) (Hedge, *hedgeMarket, *hedgeVenue, chain.Request
 			Terms: bindings.IFloorMarketTerms{RequestTimeout: 120},
 		},
 	}
+	market.head.ParentHash = market.finalized.Hash()
 	trade := &hedgeVenue{now: &now}
 	h := Hedge{
 		Requests: Requests{Store: store.New(filepath.Join(t.TempDir(), "floor.bolt")), Scope: "fixture"},
@@ -551,6 +552,11 @@ type hedgeMarket struct {
 	requestReads, fundedReads          int
 	cancels, rejections, funds         int
 	lastFill                           bindings.IHedgeAttestorFill
+}
+
+func (m *hedgeMarket) setHeadTimes(latest, finalized uint64) {
+	m.head.Time, m.finalized.Time = latest, finalized
+	m.head.ParentHash = m.finalized.Hash()
 }
 
 func (m *hedgeMarket) Head(context.Context) (*types.Header, error)      { return m.head, nil }
@@ -739,7 +745,7 @@ func TestTreasuryAccountingWhileCancelPending(t *testing.T) {
 		t.Fatal(err)
 	}
 	*now = chain.UnixTime(market.cutoff() + 1)
-	market.head.Time, market.finalized.Time = market.cutoff()+1, market.cutoff()+1
+	market.setHeadTimes(market.cutoff()+1, market.cutoff()+1)
 	market.cancelErr = chain.ErrTxPending
 	for range 2 {
 		if err := h.handle(t.Context(), market.finalized, event); !errors.Is(err, chain.ErrTxPending) {
@@ -1205,6 +1211,24 @@ func TestHedgeExecutionBudget(t *testing.T) {
 	}
 }
 
+func TestPurchaseWaitsForMatchingParent(t *testing.T) {
+	t.Parallel()
+	h, market, trade, event, _ := hedgeFixture(t)
+	trade.onQuote = func() { market.head.ParentHash = common.Hash{1} }
+	if err := h.handle(t.Context(), market.finalized, event); !errors.Is(err, chain.ErrInconsistentHeads) || trade.buys != 0 {
+		t.Fatalf("mismatched parent after quote: buys=%d err=%v", trade.buys, err)
+	}
+	trade.onQuote = nil
+	trade.lookupErr = venue.ErrPurchaseNotFound
+	market.head.ParentHash = market.finalized.Hash()
+	if err := h.handle(t.Context(), market.finalized, event); err != nil {
+		t.Fatal(err)
+	}
+	if trade.buys != 1 || len(lookupIntent(t, h, event).Attempts) != 1 {
+		t.Fatal("consistent successor did not recover the original attempt exactly once")
+	}
+}
+
 func TestPurchaseWaitsForConsistentHeads(t *testing.T) {
 	t.Parallel()
 	for _, stage := range []string{"before quote", "after quote"} {
@@ -1263,14 +1287,14 @@ func TestPurchaseLeavesTimeToFundOnBothClocks(t *testing.T) {
 			late := market.cutoff() - 4
 			switch stage {
 			case "before quote":
-				market.head.Time, market.finalized.Time = late, late-1
+				market.setHeadTimes(late, late-1)
 				*now = chain.UnixTime(late)
 				trade.onQuote = func() { t.Fatal("started a quote too late to fund") }
 			case "host advances":
 				market.head.Time = late - 40
 				trade.onQuote = func() { *now = chain.UnixTime(late) }
 			case "chain advances":
-				trade.onQuote = func() { market.head.Time, market.finalized.Time = late, late-1 }
+				trade.onQuote = func() { market.setHeadTimes(late, late-1) }
 			case "retry":
 				trade.buyErr = context.DeadlineExceeded
 				if err := h.handle(ctx, market.finalized, event); !errors.Is(err, trade.buyErr) {

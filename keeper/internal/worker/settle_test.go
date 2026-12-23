@@ -196,7 +196,7 @@ func TestExternallySettledLoanRecordsLocalObservationBeforeRetirement(t *testing
 	h, m, _, event, _ := hedgeFixture(t)
 	m.events = []chain.RequestEvent{event}
 	m.request.Status = chain.RequestFunded
-	m.head.Time, m.finalized.Time = m.request.Expiry+30, m.request.Expiry+20
+	m.setHeadTimes(m.request.Expiry+30, m.request.Expiry+20)
 	id, err := venue.NewPurchaseID(h.ChainID, h.Market, event.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -233,7 +233,7 @@ func TestFinalizedSettledDefaultRecordsObservationBeforeSale(t *testing.T) {
 	h, m, _, event, _ := hedgeFixture(t)
 	m.events = []chain.RequestEvent{event}
 	m.request.Status = chain.RequestFunded
-	m.head.Time, m.finalized.Time = m.request.Expiry+30, m.request.Expiry+20
+	m.setHeadTimes(m.request.Expiry+30, m.request.Expiry+20)
 	id, err := venue.NewPurchaseID(h.ChainID, h.Market, event.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -268,8 +268,7 @@ func TestSettleAuctionsResolutionAndLateSettlement(t *testing.T) {
 		m.request.Status = chain.RequestFunded
 		m.request.Terms.GracePeriod = grace
 		m.request.Terms.SettlementDeadline = deadline
-		m.head.Time = m.request.Expiry + headOffset
-		m.finalized.Time = m.request.Expiry + headOffset
+		m.setHeadTimes(m.request.Expiry+headOffset, m.request.Expiry+headOffset)
 		*now = chain.UnixTime(m.head.Time)
 		purchase, err := venue.NewPurchaseID(h.ChainID, h.Market, event.ID)
 		if err != nil {
