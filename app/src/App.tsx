@@ -1,10 +1,8 @@
 import { useRef, useState } from 'react'
-import { compareSale, defaultBid, forSameCash, outcome, quantity, quote, strikes, unit, type Scenario, type Strike } from './quote'
+import { compareSale, defaultBid, forSameCash, outcome, priceUnit, quantity, quote, strikes, type Scenario, type Strike } from './quote'
+import { cash, costPercent } from './format'
 
-const currency = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
-const cash = (amount: number) => currency.format(amount / unit)
-
-const baseline = quote(90)
+const baseline = quote(90n)
 
 const scenarios = [
   ['rebound', 'Rebound'],
@@ -16,6 +14,7 @@ function PriceChart({ strike, rebound }: { strike: Strike; rebound: boolean }) {
   const prices = [100, 97, 87, 91, 83, 84, 74, 70, 77, 73, 79, 81,
     ...(rebound ? [84, 83, 89, 87, 92, 96, 93, 95] : [75, 74, 68, 72, 66, 65, 61, 60])]
   const y = (price: number) => 24 + (100 - price) * 3.8
+  const strikeY = y(Number(strike))
   const points = prices.map((price, i) => `${18 + i * 24},${y(price)}`).join(' ')
   const close = rebound ? 95 : 60
   return (
@@ -27,9 +26,9 @@ function PriceChart({ strike, rebound }: { strike: Strike; rebound: boolean }) {
         </pattern>
       </defs>
       {[24, 100, 176].map(at => <path key={at} d={`M18 ${at}H474`} className="gridline" />)}
-      <rect x="18" y={y(strike)} width="456" height={188-y(strike)} fill="url(#hatch)" />
-      <path d={`M18 ${y(strike)}H474`} className="strike" />
-      <text x="240" y={y(strike) - 7} textAnchor="middle" className="strike-label">${strike} put</text>
+      <rect x="18" y={strikeY} width="456" height={188-strikeY} fill="url(#hatch)" />
+      <path d={`M18 ${strikeY}H474`} className="strike" />
+      <text x="240" y={strikeY - 7} textAnchor="middle" className="strike-label">${strike} put</text>
       <polyline points={points} className="price" />
       <circle cx="18" cy="24" r="4" />
       <circle cx="186" cy={y(70)} r="4" />
@@ -45,7 +44,7 @@ function PriceChart({ strike, rebound }: { strike: Strike; rebound: boolean }) {
   )
 }
 
-function SameCash({ offer, bid }: { offer: ReturnType<typeof quote>; bid?: number }) {
+function SameCash({ offer, bid }: { offer: ReturnType<typeof quote>; bid?: bigint }) {
   const { loan, cap, fits } = forSameCash(offer, baseline)
   return (
     <details className="same-cash">
@@ -54,7 +53,7 @@ function SameCash({ offer, bid }: { offer: ReturnType<typeof quote>; bid?: numbe
         {fits ? <>Yes. Borrow {cash(loan.principal)} and repay {cash(loan.repayment)}.
           For the same cash, the higher strike costs {cash(loan.cost - baseline.cost)} extra over the week.
           {bid !== undefined && <> At a ${bid} bid, the lender’s shortfall would be{' '}
-            {cash(compareSale(loan, bid).difference)} with the ${loan.strike} put and{' '}
+            {cash(compareSale(loan, bid).difference)} with the ${loan.strike / priceUnit} put and{' '}
             {cash(compareSale(baseline, bid).difference)} with the $90 put.</>}</>
         : <>No. With this premium you’d need {cash(loan.principal)} of principal.
           Repayment would be {cash(loan.repayment)}, above the {cash(cap)} limit.</>}
@@ -92,12 +91,12 @@ function Sold({ lender, sale }: { lender: boolean; sale: ReturnType<typeof compa
     <h2>{summary}</h2>
     <p>The borrower misses repayment. At a $60 close, the put pays {cash(sale.payoff)}.
       The lot sells for {cash(sale.proceeds)}. Your vault receives {cash(sale.recovered)}.
-      {sale.missedInterest > 0 && <> Unpaid interest is {cash(sale.missedInterest)}.</>}
-      {sale.surplus > 0 && <> The borrower can claim the remaining {cash(sale.surplus)}.</>}</p>
+      {sale.missedInterest > 0n && <> Unpaid interest is {cash(sale.missedInterest)}.</>}
+      {sale.surplus > 0n && <> The borrower can claim the remaining {cash(sale.surplus)}.</>}</p>
   </>
 }
 
-function Unsold({ lender, payoff }: { lender: boolean; payoff: number }) {
+function Unsold({ lender, payoff }: { lender: boolean; payoff: bigint }) {
   return <>
     <h2>{lender ? 'Your vault is still waiting.' : 'Your tokens are still for sale.'}</h2>
     <p>{lender ? 'The borrower missed repayment.' : 'You missed repayment.'} The stock closes at $60.
@@ -110,10 +109,10 @@ function App() {
   const [lender, setLender] = useState(false)
   const [switched, setSwitched] = useState(false)
   const heading = useRef<HTMLHeadingElement>(null)
-  const [strike, setStrike] = useState<Strike>(90)
+  const [strike, setStrike] = useState<Strike>(90n)
   const [expensive, setExpensive] = useState(false)
   const [scenario, setScenario] = useState<Scenario>('rebound')
-  const [bid, setBid] = useState(defaultBid)
+  const [bid, setBid] = useState<bigint>(defaultBid)
   const loan = quote(strike, expensive)
   const extraCash = loan.net - baseline.net
   const sale = scenario === 'sale' ? compareSale(loan, bid) : null
@@ -155,8 +154,8 @@ function App() {
           </figure>
           {sale && <div className="bid">
             <label htmlFor="bid">Sample Elysium sale price per token<strong>${bid}</strong></label>
-            <input id="bid" type="range" min={30} max={63} step={1} value={bid}
-              aria-valuetext={`$${bid} per token`} onChange={event => setBid(event.currentTarget.valueAsNumber)} />
+            <input id="bid" type="range" min={30} max={63} step={1} value={String(bid)}
+              aria-valuetext={`$${bid} per token`} onChange={event => setBid(BigInt(event.currentTarget.value))} />
             <div className="scale"><span>$30 minimum</span><span>$63 opening</span></div>
           </div>}
           <div className="result" aria-live="polite">
@@ -211,7 +210,7 @@ function App() {
               <button key={value} aria-pressed={strike === value} onClick={() => setStrike(value)}>${value}</button>
             )}
           </div>
-          {strike === 95 &&
+          {strike === 95n &&
             <label><input type="checkbox" checked={expensive} onChange={e => setExpensive(e.target.checked)} />
               Try a $675 premium instead of $325</label>}
           <div aria-live="polite">
@@ -225,12 +224,12 @@ function App() {
               <div><dt>Repayment</dt><dd>{cash(loan.repayment)}</dd></div>
               <div className="total"><dt>Seven-day cost</dt><dd>{cash(loan.cost)}</dd></div>
             </dl>
-            <p className="ratio">{(100 * loan.cost / loan.net).toFixed(2)}% of cash received, before any put payoff.</p>
+            <p className="ratio">{costPercent(loan.cost, loan.net)}% of cash received, before any put payoff.</p>
           </div>
-          {strike === 95 && <p className="marginal">Compared with the $90 put, you get{' '}
-            {cash(Math.abs(extraCash))} {extraCash < 0 ? 'less' : 'more'} cash and pay{' '}
+          {strike === 95n && <p className="marginal">Compared with the $90 put, you get{' '}
+            {cash(extraCash < 0n ? -extraCash : extraCash)} {extraCash < 0n ? 'less' : 'more'} cash and pay{' '}
             {cash(loan.cost - baseline.cost)} more in premium and interest.</p>}
-          {strike !== 90 && <SameCash offer={loan} bid={sale ? bid : undefined} />}
+          {strike !== 90n && <SameCash offer={loan} bid={sale ? bid : undefined} />}
           <p className="terms">Early repayment costs the full amount. Repay through six hours after expiry
             to reclaim the tokens. A repaid borrower can still claim any put payoff.</p>
         </section>}
