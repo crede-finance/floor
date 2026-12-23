@@ -60,45 +60,7 @@ func redactRPCString(endpoint, value string) string {
 		return value
 	}
 	hostname := parsed.Hostname()
-	secrets := []string{parsed.Host, hostname}
-	if parsed.User != nil {
-		// Providers can echo just the username, including an API key used
-		// without a password.
-		password, _ := parsed.User.Password()
-		secrets = append(secrets, parsed.User.String())
-		for _, secret := range []string{parsed.User.Username(), password} {
-			if secret != "" {
-				secrets = append(secrets, secret, url.User(secret).String(), url.QueryEscape(secret), url.PathEscape(secret))
-			}
-		}
-	}
-	if parsed.RawQuery != "" {
-		secrets = append(secrets, parsed.RawQuery, url.QueryEscape(parsed.RawQuery))
-		for _, vals := range parsed.Query() {
-			for _, v := range vals {
-				if len(v) >= 3 {
-					secrets = append(secrets, v, url.QueryEscape(v))
-				}
-			}
-		}
-	}
-	if len(parsed.Path) > 1 {
-		escapedPath := parsed.EscapedPath()
-		secrets = append(secrets, parsed.Path, escapedPath)
-		// Split before decoding so an encoded slash stays inside the key.
-		// A provider may echo the original spelling or re-encode the key.
-		for segment := range strings.SplitSeq(escapedPath, "/") {
-			decoded, err := url.PathUnescape(segment)
-			if err == nil && len(decoded) >= 4 {
-				secrets = append(secrets, segment, decoded, url.PathEscape(decoded), url.QueryEscape(decoded))
-			}
-		}
-		for seg := range strings.SplitSeq(strings.Trim(parsed.Path, "/"), "/") {
-			if len(seg) >= 4 {
-				secrets = append(secrets, seg)
-			}
-		}
-	}
+	secrets := rpcCredentialForms(endpoint, parsed)
 	// Match the longest credential or host first. Otherwise a username
 	// shared with a longer value can leave its suffix visible.
 	slices.SortFunc(secrets, func(a, b string) int { return len(b) - len(a) })
@@ -114,6 +76,58 @@ func redactRPCString(endpoint, value string) string {
 		pairs = append(pairs, secret, mask)
 	}
 	return strings.NewReplacer(pairs...).Replace(value)
+}
+
+// A provider can echo just one credential, in its original spelling, decoded
+// or re-encoded. Split the raw components first to preserve escaped delimiters.
+func rpcCredentialForms(endpoint string, parsed *url.URL) []string {
+	secrets := []string{parsed.Host, parsed.Hostname()}
+	add := func(raw string, unescape func(string) (string, error)) {
+		if raw == "" {
+			return
+		}
+		secrets = append(secrets, raw)
+		if decoded, err := unescape(raw); err == nil {
+			secrets = append(secrets, decoded, url.PathEscape(decoded), url.QueryEscape(decoded))
+		}
+	}
+
+	if parsed.User != nil {
+		// net/url normalizes escapes in User.String, so keep the input too.
+		_, authority, _ := strings.Cut(endpoint, "//")
+		if end := strings.IndexAny(authority, "/?#"); end >= 0 {
+			authority = authority[:end]
+		}
+		if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+			user, password, _ := strings.Cut(authority[:at], ":")
+			secrets = append(secrets, authority[:at], user, password)
+		}
+		password, _ := parsed.User.Password()
+		secrets = append(secrets, parsed.User.String())
+		for _, secret := range []string{parsed.User.Username(), password} {
+			if secret != "" {
+				secrets = append(secrets, secret, url.User(secret).String(), url.QueryEscape(secret), url.PathEscape(secret))
+			}
+		}
+	}
+	if parsed.RawQuery != "" {
+		secrets = append(secrets, parsed.RawQuery, url.QueryEscape(parsed.RawQuery))
+		for pair := range strings.SplitSeq(parsed.RawQuery, "&") {
+			_, value, _ := strings.Cut(pair, "=")
+			add(value, url.QueryUnescape)
+		}
+	}
+	if escaped := parsed.EscapedPath(); escaped != "" && escaped != "/" {
+		secrets = append(secrets, parsed.Path, escaped)
+		for segment := range strings.SplitSeq(escaped, "/") {
+			add(segment, url.PathUnescape)
+		}
+		// Some providers split the path again after decoding a slash.
+		for segment := range strings.SplitSeq(parsed.Path, "/") {
+			secrets = append(secrets, segment)
+		}
+	}
+	return secrets
 }
 
 func redactRPC(endpoint string) func([]string, slog.Attr) slog.Attr {

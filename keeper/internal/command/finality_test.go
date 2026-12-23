@@ -1170,11 +1170,22 @@ func TestFinalityRedactsStandaloneRPCUsername(t *testing.T) {
 		endpoint := "https://" + credentials.String() + "@rpc.example.test"
 		assertRedactedRPCFailure(t, endpoint, username, url.User(username).String(), url.PathEscape(username), url.QueryEscape(username))
 	}
+	assertRedactedRPCFailure(t, "https://synthetic%2fuser:demo%3dpass@rpc.example.test",
+		"synthetic%2fuser", "synthetic/user", "demo%3dpass", "demo=pass")
+}
+
+func TestFinalityRedactsStandaloneRPCQueryCredentials(t *testing.T) {
+	t.Parallel()
+	const endpoint = "https://rpc.example.test/?"
+	assertRedactedRPCFailure(t, endpoint+"api_key=xy&another=z", "xy", "z")
+	assertRedactedRPCFailure(t, endpoint+"api_key=synthetic%2fsecret&api_key=next%3dkey%26value",
+		"synthetic%2fsecret", "synthetic%2Fsecret", "synthetic/secret", "next%3dkey%26value", "next=key&value")
+	assertRedactedRPCFailure(t, endpoint+"token=with+spaces%2band%3d", "with+spaces%2band%3d", "with spaces+and=", "with%20spaces+and=")
 }
 
 func TestFinalityRedactsStandaloneRPCPathCredentials(t *testing.T) {
 	t.Parallel()
-	for _, segment := range []string{"synthetic-key%3D", "synthetic-key%3d", "synthetic%2Fkey+with%20space%40provider%3D"} {
+	for _, segment := range []string{"abc", "x%3d", "synthetic-key%3D", "synthetic-key%3d", "synthetic%2Fkey+with%20space%40provider%3D"} {
 		decoded, err := url.PathUnescape(segment)
 		if err != nil {
 			t.Fatal(err)
@@ -1182,6 +1193,7 @@ func TestFinalityRedactsStandaloneRPCPathCredentials(t *testing.T) {
 		endpoint := "https://rpc.example.test/v2/" + segment
 		assertRedactedRPCFailure(t, endpoint, segment, decoded, url.PathEscape(decoded), url.QueryEscape(decoded))
 	}
+	assertRedactedRPCFailure(t, "https://rpc.example.test/v2/bcd%2Fxyz", "bcd", "xyz")
 }
 
 func assertRedactedRPCFailure(t *testing.T, endpoint string, echoes ...string) {
