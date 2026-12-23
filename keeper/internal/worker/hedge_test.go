@@ -411,7 +411,9 @@ func TestPendingPurchaseReconcilesAfterFundingWindow(t *testing.T) {
 		t.Fatalf("initial purchase = %v", err)
 	}
 	cutoff := market.cutoff()
-	if trade.buys != 1 || !trade.deadline.Equal(chain.UnixTime(cutoff)) {
+	// One second each for the venue call and poll, plus 30s for inclusion.
+	wantDeadline := chain.UnixTime(cutoff - 32)
+	if trade.buys != 1 || !trade.deadline.Equal(wantDeadline) || !lookupIntent(t, h, event).Attempts[0].Deadline.Equal(wantDeadline) {
 		t.Fatalf("venue order deadline = %v, buys = %d", trade.deadline, trade.buys)
 	}
 	market.head.Time = cutoff + 1
@@ -482,7 +484,7 @@ func hedgeFixture(t *testing.T) (Hedge, *hedgeMarket, *hedgeVenue, chain.Request
 		Requests: Requests{Store: store.New(filepath.Join(t.TempDir(), "floor.bolt")), Scope: "fixture"},
 		Chain:    market, Venue: trade, VenueTag: venue.SimulatedVenueTag, Account: "test",
 		ChainID: big.NewInt(31337), Market: common.Address{1}, Ticker: ticker, Underlying: "NVDA",
-		CallTimeout: time.Second, SignatureTTL: 30 * time.Second,
+		PollInterval: time.Second, QuoteTTL: 15 * time.Second, CallTimeout: time.Second, SignatureTTL: 30 * time.Second,
 		Now: func() time.Time { return now }, Logger: slog.New(slog.DiscardHandler),
 	}
 	return h, market, trade, chain.RequestEvent{ID: big.NewInt(1), BlockNumber: 2, BlockHash: market.finalized.Hash()}, &now
@@ -543,6 +545,7 @@ type hedgeMarket struct {
 	funded                             *bindings.FloorMarketLoanFunded
 	seenBlocks                         map[uint64]common.Hash
 	enabled                            bool
+	senderErr                          error
 	cancelErr, discoveryErr, fundedErr error
 	events                             []chain.RequestEvent
 	requestReads, fundedReads          int
@@ -899,7 +902,7 @@ func TestQueuedPurchaseFundsDuringLogDiscoveryFailure(t *testing.T) {
 	if p := lookupIntent(t, h, event); p.Fill == nil {
 		t.Fatal("fixture did not persist a completed fill")
 	}
-	market.finalized.Number = new(big.Int).Set(market.head.Number)
+	market.finalized = types.CopyHeader(market.head)
 	market.discoveryErr = errors.New("loan request log query unavailable")
 	if err := h.Run(t.Context()); !errors.Is(err, market.discoveryErr) {
 		t.Fatalf("discovery outage should remain visible: %v", err)
@@ -918,6 +921,12 @@ func TestLegacyQuoteIsRepricedBeforeFundingCutoff(t *testing.T) {
 	}
 	p := lookupIntent(t, h, event)
 	p.Attempts[0].Quote.SettlementRelay = common.Address{}
+	// Before the funding reserve, long-lived quotes used the full on-chain window.
+	deadline, err := p.Attempts[0].Quote.ExecutionDeadline(p.Attempts[0].Opened, chain.UnixTime(market.cutoff()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Attempts[0].Deadline = deadline
 	if !p.Attempts[0].Deadline.Equal(chain.UnixTime(market.cutoff())) {
 		t.Fatal("fixture must use the full funding window")
 	}
@@ -1194,4 +1203,129 @@ func TestHedgeExecutionBudget(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPurchaseWaitsForConsistentHeads(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{"before quote", "after quote"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			h, market, trade, event, _ := hedgeFixture(t)
+			ctx := t.Context()
+			// The request origin is unchanged. Only the two tips disagree.
+			market.head.ParentHash = event.BlockHash
+			market.finalized = types.CopyHeader(market.head)
+			conflict := func() { market.head.Extra = []byte{1} }
+			if stage == "before quote" {
+				conflict()
+				trade.onQuote = func() { t.Fatal("quoted on contradictory heads") }
+			} else {
+				trade.onQuote = conflict
+			}
+			if err := h.handle(ctx, market.finalized, event); !errors.Is(err, chain.ErrInconsistentHeads) {
+				t.Fatalf("keeper did not report contradictory heads: %v", err)
+			}
+			if trade.buys != 0 || market.funds != 0 {
+				t.Fatalf("bought %d and funded %d on contradictory heads", trade.buys, market.funds)
+			}
+			// A later block in the same second is valid. Recover any reserved
+			// quote from the journal, then fund the single resulting fill.
+			market.head = &types.Header{Number: big.NewInt(4), ParentHash: market.finalized.Hash(), Time: market.finalized.Time}
+			trade.onQuote = nil
+			trade.lookupErr = venue.ErrPurchaseNotFound
+			if err := h.handle(ctx, market.finalized, event); err != nil {
+				t.Fatal(err)
+			}
+			trade.lookupErr = nil
+			market.finalized = types.CopyHeader(market.head)
+			conflict()
+			if err := h.handle(ctx, market.finalized, event); !errors.Is(err, chain.ErrInconsistentHeads) || market.funds != 0 {
+				t.Fatalf("funded a saved execution on contradictory heads: funds=%d err=%v", market.funds, err)
+			}
+			market.head = types.CopyHeader(market.finalized)
+			if err := h.handle(ctx, market.finalized, event); err != nil {
+				t.Fatal(err)
+			}
+			if trade.buys != 1 || market.funds != 1 || len(lookupIntent(t, h, event).Attempts) != 1 {
+				t.Fatalf("recovered with %d buys and %d funding calls", trade.buys, market.funds)
+			}
+		})
+	}
+}
+
+func TestPurchaseLeavesTimeToFundOnBothClocks(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{"before quote", "host advances", "chain advances", "retry", "sender busy"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			h, market, trade, event, now := hedgeFixture(t)
+			ctx := t.Context()
+			late := market.cutoff() - 4
+			switch stage {
+			case "before quote":
+				market.head.Time, market.finalized.Time = late, late-1
+				*now = chain.UnixTime(late)
+				trade.onQuote = func() { t.Fatal("started a quote too late to fund") }
+			case "host advances":
+				market.head.Time = late - 40
+				trade.onQuote = func() { *now = chain.UnixTime(late) }
+			case "chain advances":
+				trade.onQuote = func() { market.head.Time, market.finalized.Time = late, late-1 }
+			case "retry":
+				trade.buyErr = context.DeadlineExceeded
+				if err := h.handle(ctx, market.finalized, event); !errors.Is(err, trade.buyErr) {
+					t.Fatalf("seed ambiguous order: %v", err)
+				}
+				trade.buys, trade.buyErr, trade.lookupErr = 0, nil, venue.ErrPurchaseNotFound
+				market.head.Time = late
+				*now = chain.UnixTime(late)
+			case "sender busy":
+				market.senderErr = chain.ErrTxPending
+			}
+			if err := h.handle(ctx, market.finalized, event); err != nil && !chain.OnlyTxPending(err) {
+				t.Fatal(err)
+			}
+			if trade.buys != 0 || market.rejections != 0 || market.cancels != 0 {
+				t.Fatalf("ineligible request: buys=%d rejections=%d cancellations=%d", trade.buys, market.rejections, market.cancels)
+			}
+		})
+	}
+}
+
+func (m *hedgeMarket) CheckFundingSender(context.Context, *types.Header) error { return m.senderErr }
+
+func TestLegacyExecutionInFundingReserveStillFundsAfterRestart(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h, market, trade, event, now := hedgeFixture(t)
+	trade.buyErr = context.DeadlineExceeded
+	if err := h.handle(ctx, market.finalized, event); !errors.Is(err, trade.buyErr) {
+		t.Fatalf("seed ambiguous order: %v", err)
+	}
+	p := lookupIntent(t, h, event)
+	// A keeper predating the reserve authorized execution until the contract cutoff.
+	p.Attempts[0].Deadline = chain.UnixTime(market.cutoff())
+	if err := h.Store.Update(ctx, func(tx store.Tx) error { return tx.Put(h.bucket(), p.ID.Key(), p) }); err != nil {
+		t.Fatal(err)
+	}
+	market.head.Time = market.cutoff() - 3
+	*now = chain.BlockTime(market.head)
+	trade.lookupErr = venue.ErrPurchaseNotFound
+	if err := h.handle(ctx, market.finalized, event); err != nil {
+		t.Fatal(err)
+	}
+	if trade.buys != 1 || market.rejections != 0 {
+		t.Fatal("retried or rejected an order still authorized by the old keeper")
+	}
+	trade.lookupErr = nil
+	trade.fill.FilledAt = *now
+	market.head.Time = market.cutoff()
+	*now = chain.BlockTime(market.head)
+	if err := h.handle(ctx, market.finalized, event); err != nil {
+		t.Fatal(err)
+	}
+	if trade.buys != 1 || market.funds != 1 {
+		t.Fatalf("buys=%d funds=%d", trade.buys, market.funds)
+	}
+	assertFillAttestation(t, h, market, event, lookupIntent(t, h, event), market.cutoff())
 }

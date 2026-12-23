@@ -29,6 +29,7 @@ const (
 type HedgeChain interface {
 	MarketReader
 	FundingEnabled(context.Context, *types.Header) (bool, error)
+	CheckFundingSender(context.Context, *types.Header) error
 	Fund(context.Context, *types.Header, bindings.IHedgeAttestorFill) error
 	Reject(context.Context, *big.Int) error
 	Cancel(context.Context, *big.Int) error
@@ -71,6 +72,8 @@ type Hedge struct {
 	Ticker       [32]byte
 	Underlying   string
 	PriceScale   *big.Int
+	PollInterval time.Duration
+	QuoteTTL     time.Duration
 	CallTimeout  time.Duration
 	SignatureTTL time.Duration
 	Now          func() time.Time
@@ -162,7 +165,7 @@ func (h Hedge) handle(ctx context.Context, finalized *types.Header, event chain.
 		}
 		switch p.Status {
 		case purchaseTreasury:
-			head, err := h.Chain.Head(ctx)
+			head, err := checkedHead(ctx, h.Chain, finalized)
 			if err != nil {
 				return fmt.Errorf("read chain time for treasury recovery: %w", err)
 			}
@@ -189,7 +192,7 @@ func (h Hedge) handle(ctx context.Context, finalized *types.Header, event chain.
 		return nil
 	}
 
-	head, err := h.Chain.Head(ctx)
+	head, err := checkedHead(ctx, h.Chain, finalized)
 	if err != nil {
 		return errors.Join(result, err)
 	}
@@ -232,13 +235,16 @@ func (h Hedge) handle(ctx context.Context, finalized *types.Header, event chain.
 	if p.Fill != nil {
 		return h.fund(ctx, head, p, current.Expiry, cutoff)
 	}
-	buyCutoff := chain.UnixTime(cutoff)
-	if finalityTooSlow(head, finalized, current.Terms.RequestTimeout) || head.Time >= cutoff || !h.Now().Before(buyCutoff) {
+	// Admission depends on this request's age, even just after a finality jump.
+	buyCutoff := h.buyCutoff(current)
+	if head.Time-finalized.Time >= current.Terms.RequestTimeout ||
+		!chain.BlockTime(head).Before(buyCutoff) || !h.Now().Before(buyCutoff) {
 		return nil
 	}
 	if _, err := signatureBase(head, h.Now); err != nil {
 		return err
 	}
+	quoteCutoff := chain.UnixTime(cutoff).Add(-HedgeExecutionBudget(h.PollInterval, h.CallTimeout, h.QuoteTTL, h.SignatureTTL))
 	if !found {
 		p = Purchase{
 			ID: id, Origin: event, Venue: h.VenueTag, Account: h.Account,
@@ -249,28 +255,37 @@ func (h Hedge) handle(ctx context.Context, finalized *types.Header, event chain.
 	if len(p.Attempts) > 0 {
 		attempt := p.Attempts[len(p.Attempts)-1]
 		if h.Now().Before(attempt.Deadline) && !absentAt.IsZero() {
-			if p.Venue == venue.SimulatedVenueTag && attempt.Quote.SettlementRelay == (common.Address{}) {
-				return h.purchase(ctx, p, current, buyCutoff, absentAt)
+			if p.Venue != venue.SimulatedVenueTag || attempt.Quote.SettlementRelay != (common.Address{}) {
+				// Reuse the same authorization. Concurrent submits remain idempotent at the venue.
+				return h.submitPurchase(ctx, p, attempt)
 			}
-			// Reuse the same authorization. Concurrent submits remain idempotent at the venue.
-			return h.submitPurchase(ctx, p, attempt)
-		}
-		if !confirmedAbsentAfterAttempt(p, absentAt) {
+			// A legacy simulated quote without a relay needs a fresh authorization.
+		} else if !confirmedAbsentAfterAttempt(p, absentAt) {
 			return nil
 		}
 	}
+	if !chain.BlockTime(head).Before(quoteCutoff) || !h.Now().Before(quoteCutoff) {
+		return nil
+	}
 	return h.purchase(ctx, p, current, buyCutoff, absentAt)
-}
-
-func finalityTooSlow(head, finalized *types.Header, window uint64) bool {
-	return head.Number.Cmp(finalized.Number) < 0 || head.Time < finalized.Time || head.Time-finalized.Time >= window
 }
 
 // HedgeExecutionBudget returns the post-finality sizing budget for requestTimeout:
 // discovery pass, Venue.Quote call, quote validity before Venue.Buy, Venue.Buy call,
 // funding pass, and Fill attestation validity for on-chain inclusion.
 func HedgeExecutionBudget(pollInterval, callTimeout, quoteTTL, signatureTTL time.Duration) time.Duration {
-	return pollInterval + callTimeout + quoteTTL + callTimeout + pollInterval + signatureTTL
+	return pollInterval + callTimeout + quoteTTL + fundingReserve(pollInterval, callTimeout, signatureTTL)
+}
+
+// Reserve the buy response, the next keeper pass, and time for signed funding
+// to be included. This is a planning allowance, not a latency guarantee.
+func fundingReserve(pollInterval, callTimeout, signatureTTL time.Duration) time.Duration {
+	return callTimeout + pollInterval + signatureTTL
+}
+
+func (h Hedge) buyCutoff(request bindings.IFloorMarketRequest) time.Time {
+	return chain.UnixTime(request.RequestedAt + request.Terms.RequestTimeout).
+		Add(-fundingReserve(h.PollInterval, h.CallTimeout, h.SignatureTTL))
 }
 
 func confirmedAbsentAfterAttempt(p Purchase, absentAt time.Time) bool {
@@ -372,9 +387,12 @@ func (h Hedge) submitPurchase(ctx context.Context, p Purchase, attempt Attempt) 
 	if err := checkOrigin(ctx, h.Chain, finalized, p.Origin); err != nil {
 		return err
 	}
-	head, err := h.Chain.Head(ctx)
+	head, err := checkedHead(ctx, h.Chain, finalized)
 	if err != nil {
 		return fmt.Errorf("refresh chain head before purchase: %w", err)
+	}
+	if err := h.Chain.CheckFundingSender(ctx, head); err != nil {
+		return fmt.Errorf("check funding sender before purchase: %w", err)
 	}
 	current, err := h.Chain.Request(ctx, head, p.Origin.ID)
 	if err != nil {
@@ -386,8 +404,9 @@ func (h Hedge) submitPurchase(ctx context.Context, p Purchase, attempt Attempt) 
 	}
 	// Compare finality lag with the snapshotted funding window on the configured network.
 	// The exact finalized request must still leave usable time on both clocks.
+	cutoff := h.buyCutoff(current)
 	if !enabled || current.Status != chain.RequestPending ||
-		head.Time >= current.RequestedAt+current.Terms.RequestTimeout || finalityTooSlow(head, finalized, current.Terms.RequestTimeout) {
+		!chain.BlockTime(head).Before(cutoff) || head.Time-finalized.Time >= current.Terms.RequestTimeout {
 		return nil
 	}
 	if _, err := signatureBase(head, h.Now); err != nil {
@@ -396,7 +415,8 @@ func (h Hedge) submitPurchase(ctx context.Context, p Purchase, attempt Attempt) 
 	if err := attempt.Quote.CheckPremium(current.Principal, current.MaxPremium); err != nil {
 		return fmt.Errorf("recheck authorized quote before purchase: %w", err)
 	}
-	cutoff := chain.UnixTime(current.RequestedAt + current.Terms.RequestTimeout)
+	// Enforce today's tighter deadline on retries without rewriting a legacy
+	// authorization. A lookup can still return a fill under its original terms.
 	quote := attempt.Quote
 	if attempt.Deadline.Before(quote.ValidUntil) {
 		quote.ValidUntil = attempt.Deadline

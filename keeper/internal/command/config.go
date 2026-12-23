@@ -214,11 +214,15 @@ func (c config) validateFinality() error {
 	if c.RPCTimeout <= 0 || c.PollInterval <= 0 || c.SignatureTTL < time.Second || c.QuoteTTL < time.Second {
 		return errors.New("keeper requires positive rpc_timeout, poll_interval, signature_ttl, and quote_ttl")
 	}
+	// All six stages of the execution budget must fit in time.Duration.
+	if max(c.RPCTimeout, c.PollInterval, c.SignatureTTL, c.QuoteTTL) > math.MaxInt64/6 {
+		return errors.New("keeper timing inputs are too large for the execution budget")
+	}
 	return nil
 }
 
 func (c config) validate() error {
-	if err := c.validateEndpoint(); err != nil {
+	if err := c.validateFinality(); err != nil {
 		return err
 	}
 	if c.StatePath == "" || !nonzeroAddress(c.Market) || !nonzeroAddress(c.Relay) {
@@ -229,8 +233,7 @@ func (c config) validate() error {
 			return errors.New("relay_targets contains an invalid address")
 		}
 	}
-	if c.RPCTimeout <= 0 || c.PollInterval <= 0 || c.SignatureTTL < time.Second || c.QuoteTTL < time.Second ||
-		c.MarkInterval < time.Second || !(c.Volatility > 0) || math.IsInf(c.Volatility, 0) {
+	if c.MarkInterval < time.Second || !(c.Volatility > 0) || math.IsInf(c.Volatility, 0) {
 		return errors.New("keeper requires positive durations and finite positive implied_volatility")
 	}
 	return nil

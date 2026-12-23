@@ -383,13 +383,15 @@ func TestReportFinality(t *testing.T) {
 		anyErr  bool
 	}{
 		{"lag below window passes", stubFinalityReader{lag: 30, window: 120}, nil, false},
+		{"lag leaves just over the execution budget", stubFinalityReader{lag: 52, window: 120}, nil, false},
+		{"lag consumes execution budget", stubFinalityReader{lag: 53, window: 120}, nil, true},
 		{"lag equal to window fails", stubFinalityReader{lag: 120, window: 120}, nil, true},
 		{"lag above window fails", stubFinalityReader{lag: 121, window: 120}, nil, true},
 		{"reader error propagates", stubFinalityReader{err: readerErr}, readerErr, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := reportFinality(t.Context(), tc.reader, slog.New(slog.DiscardHandler))
+			err := reportFinality(t.Context(), tc.reader, slog.New(slog.DiscardHandler), defaultConfig().executionBudget())
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) {
 					t.Fatalf("reportFinality() = %v, want %v", err, tc.wantErr)

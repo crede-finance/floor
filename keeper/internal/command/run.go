@@ -104,7 +104,7 @@ func runMeasureFinality(ctx context.Context, role string, args []string) int {
 		PollInterval:    cfg.PollInterval,
 		QuoteTTL:        cfg.QuoteTTL,
 		SignatureTTL:    cfg.SignatureTTL,
-		ExecutionBudget: worker.HedgeExecutionBudget(cfg.PollInterval, cfg.RPCTimeout, cfg.QuoteTTL, cfg.SignatureTTL),
+		ExecutionBudget: cfg.executionBudget(),
 		MinTerm:         flags.minTerm,
 		CSVPath:         flags.csvPath,
 	}
@@ -158,7 +158,7 @@ func run(ctx context.Context, cfg config, role string, logger *slog.Logger) erro
 		return err
 	}
 	if role == "hedgekeeper" && cfg.ChainID == 99801 {
-		if err := reportFinality(ctx, client, logger); err != nil {
+		if err := reportFinality(ctx, client, logger, cfg.executionBudget()); err != nil {
 			logger.Warn("testnet finality preflight failed; continuing purchase recovery", "error", err)
 		}
 	}
@@ -227,21 +227,26 @@ func checkFinality(ctx context.Context, cfg config, logger *slog.Logger) error {
 		return err
 	}
 	defer client.RPC.Close()
-	return reportFinality(ctx, client, logger)
+	return reportFinality(ctx, client, logger, cfg.executionBudget())
 }
 
 type finalityReader interface {
 	FinalityWindow(context.Context) (uint64, uint64, error)
 }
 
-func reportFinality(ctx context.Context, client finalityReader, logger *slog.Logger) error {
+func (c config) executionBudget() time.Duration {
+	return worker.HedgeExecutionBudget(c.PollInterval, c.RPCTimeout, c.QuoteTTL, c.SignatureTTL)
+}
+
+func reportFinality(ctx context.Context, client finalityReader, logger *slog.Logger, budget time.Duration) error {
 	lag, window, err := client.FinalityWindow(ctx)
 	if err != nil {
 		return fmt.Errorf("measure deployment finality: %w", err)
 	}
-	logger.Info("observed market finality window", "finality_lag_seconds", lag, "request_timeout_seconds", window)
-	if lag >= window {
-		return errors.New("observed finality lag reaches or exceeds the market funding window")
+	seconds := nonnegativeUint64(ceilDurationSeconds(budget))
+	logger.Info("observed market finality window", "finality_lag_seconds", lag, "request_timeout_seconds", window, "execution_budget_seconds", seconds)
+	if lag >= window || window-lag <= seconds {
+		return errors.New("observed finality lag plus execution budget reaches or exceeds the market funding window")
 	}
 	return nil
 }
@@ -259,6 +264,7 @@ func roleAction(cfg config, role string, c *chain.Client, requests worker.Reques
 		return (worker.Hedge{
 			Requests: requests, Chain: c, Venue: sim, VenueTag: venue.SimulatedVenueTag, Account: "simulated",
 			Market: c.Market, ChainID: c.ChainID, Ticker: c.Ticker, Underlying: c.Underlying, PriceScale: c.PriceScale,
+			PollInterval: cfg.PollInterval, QuoteTTL: cfg.QuoteTTL,
 			CallTimeout: cfg.RPCTimeout, SignatureTTL: cfg.SignatureTTL, Now: sim.Now, Logger: logger,
 		}).Run, nil
 	case "settlekeeper":

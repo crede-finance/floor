@@ -91,8 +91,8 @@ func parseMeasureFinalityArgs(args []string) (measureFinalityFlags, error) {
 	if parsed.interval <= 0 || parsed.interval > parsed.duration {
 		return measureFinalityFlags{}, errors.New("--interval must be positive and at most --duration")
 	}
-	if parsed.minTerm <= 0 {
-		return measureFinalityFlags{}, errors.New("--min-term must be positive")
+	if parsed.minTerm < time.Hour || parsed.minTerm > 30*24*time.Hour || parsed.minTerm%time.Second != 0 {
+		return measureFinalityFlags{}, errors.New("--min-term must be whole seconds from 1 hour to 30 days")
 	}
 	return parsed, nil
 }
@@ -142,10 +142,13 @@ type finalitySummary struct {
 	UnfinalizedTrackedBlocks         uint64                `json:"unfinalized_tracked_blocks"`
 	TimestampLagSeconds              finalityMetricSummary `json:"timestamp_lag_seconds"`
 	TimeToFinalitySeconds            finalityMetricSummary `json:"time_to_finality_seconds"`
+	FundingAgeSeconds                finalityMetricSummary `json:"funding_age_seconds"`
 	HeadStalenessSeconds             finalityMetricSummary `json:"head_staleness_seconds"`
 	RecommendedRequestTimeoutSeconds *uint64               `json:"recommended_request_timeout_seconds"`
 	RecommendedP99TimeoutSeconds     *uint64               `json:"recommended_p99_request_timeout_seconds"`
 	MinTermSeconds                   uint64                `json:"min_term_seconds"`
+	UnfinishedWaitLowerBoundSeconds  float64               `json:"unfinished_wait_lower_bound_seconds"`
+	WindowWithinContractBounds       bool                  `json:"window_within_contract_bounds"`
 	WindowValid                      bool                  `json:"window_valid"`
 	WindowError                      string                `json:"window_error,omitempty"`
 }
@@ -189,6 +192,8 @@ func openFinalityCSV(path string) (*finalityCSVWriter, error) {
 		"resolved_ttf_max_seconds",
 		"gap_detected",
 		"error",
+		"latest_hash",
+		"finalized_hash",
 	}
 	if err := w.Write(header); err != nil {
 		_ = file.Close()
@@ -261,7 +266,6 @@ func sampleFinality(ctx context.Context, reader finalityHeaderReader, opts final
 	if err != nil {
 		return finalitySummary{}, false, err
 	}
-	defer func() { _ = csvOut.close() }()
 
 	startedAt := clock.Now().UTC()
 	endAt := startedAt.Add(opts.Duration)
@@ -279,10 +283,20 @@ func sampleFinality(ctx context.Context, reader finalityHeaderReader, opts final
 		hasSeenBlock     bool
 		lagSamples       []float64
 		ttfSamples       []float64
+		fundingAges      []float64
+		fundingClock     time.Time
 		stalenessSamples []float64
 		csvErr           error
 	)
 	tracked := make(map[uint64]trackedBlock)
+	// At a gap or the end of sampling, these waits are right-censored.
+	// Only the last good observation supplies evidence. Never count host sleep.
+	var unfinishedWait float64
+	recordUnfinished := func() {
+		for _, entry := range tracked {
+			unfinishedWait = max(unfinishedWait, fundingClock.Sub(entry.inclusionTime).Seconds())
+		}
+	}
 	completed := false
 
 	for ctx.Err() == nil {
@@ -323,21 +337,21 @@ func sampleFinality(ctx context.Context, reader finalityHeaderReader, opts final
 			logger.Warn("finality sample RPC failed", "error", safeErr)
 			if writeErr := csvOut.writeRow([]string{
 				sampleNow.Format(time.RFC3339Nano), "rpc_error",
-				"", "", "", "", "", "", "", "0", "", "false", safeErr,
+				"", "", "", "", "", "", "", "0", "", "false", safeErr, "", "",
 			}); writeErr != nil {
 				csvErr = writeErr
 				break
 			}
-		} else if latest.Number.Cmp(finalized.Number) < 0 || latest.Time < finalized.Time {
+		} else if err := chain.CheckHeadPair(latest, finalized); err != nil {
 			anomalies++
-			logger.Warn("RPC latest head is behind finalized head",
+			logger.Warn("inconsistent RPC heads", "error", err,
 				"latest_block", latest.Number.Uint64(), "latest_time", latest.Time,
 				"finalized_block", finalized.Number.Uint64(), "finalized_time", finalized.Time)
 			if writeErr := csvOut.writeRow([]string{
 				sampleNow.Format(time.RFC3339Nano), "anomaly",
 				strconv.FormatUint(latest.Number.Uint64(), 10), strconv.FormatUint(latest.Time, 10),
 				strconv.FormatUint(finalized.Number.Uint64(), 10), strconv.FormatUint(finalized.Time, 10),
-				"", "", "", "0", "", "false", "latest head behind finalized head",
+				"", "", "", "0", "", "false", err.Error(), latest.Hash().Hex(), finalized.Hash().Hex(),
 			}); writeErr != nil {
 				csvErr = writeErr
 				break
@@ -349,6 +363,7 @@ func sampleFinality(ctx context.Context, reader finalityHeaderReader, opts final
 			if !lastSuccessAt.IsZero() && sampleNow.Sub(lastSuccessAt) > 3*opts.Interval {
 				gaps++
 				gapDetected = true
+				recordUnfinished()
 				droppedTracked += uint64(len(tracked))
 				clear(tracked)
 			}
@@ -357,44 +372,36 @@ func sampleFinality(ctx context.Context, reader finalityHeaderReader, opts final
 			latestNum := latest.Number.Uint64()
 			finNum := finalized.Number.Uint64()
 			lagSec := float64(latest.Time - finalized.Time)
+			// Preserve the signed wall-clock metric. The keeper admits quotes
+			// only when both the host and the chain have enough time left.
+			fundingClock = chain.BlockTime(latest)
+			if sampleNow.After(fundingClock) {
+				fundingClock = sampleNow
+			}
 			stalenessSec := sampleNow.Sub(chain.BlockTime(latest)).Seconds()
 			lagSamples = append(lagSamples, lagSec)
 			stalenessSamples = append(stalenessSamples, stalenessSec)
 
-			var resolvedNums []uint64
-			for num := range tracked {
-				if num <= finNum {
-					resolvedNums = append(resolvedNums, num)
+			// A batch crossing a sampled height gives a timing proxy, not a
+			// canonical log check. At an exact match we can detect displacement.
+			before := len(ttfSamples)
+			for num, entry := range tracked {
+				if num > finNum {
+					continue
 				}
-			}
-			slices.Sort(resolvedNums)
-			var resolvedMaxTTF *float64
-			for _, num := range resolvedNums {
-				entry := tracked[num]
 				delete(tracked, num)
-				ttf := sampleNow.Sub(entry.inclusionTime).Seconds()
-				ttfSamples = append(ttfSamples, ttf)
-				if resolvedMaxTTF == nil || ttf > *resolvedMaxTTF {
-					v := ttf
-					resolvedMaxTTF = &v
+				if num == finNum && entry.hash != finalized.Hash() {
+					droppedTracked++
+					continue
 				}
+				ttfSamples = append(ttfSamples, sampleNow.Sub(entry.inclusionTime).Seconds())
+				fundingAges = append(fundingAges, fundingClock.Sub(entry.inclusionTime).Seconds())
 			}
-
 			if latestNum > finNum {
-				h := latest.Hash()
-				if existing, ok := tracked[latestNum]; !ok || existing.hash != h {
-					tracked[latestNum] = trackedBlock{
-						hash:          h,
-						inclusionTime: chain.BlockTime(latest),
-					}
-				}
-			} else if hasSeenBlock && latestNum > maxSeenBlock {
-				ttf := sampleNow.Sub(chain.BlockTime(latest)).Seconds()
-				ttfSamples = append(ttfSamples, ttf)
-				if resolvedMaxTTF == nil || ttf > *resolvedMaxTTF {
-					v := ttf
-					resolvedMaxTTF = &v
-				}
+				tracked[latestNum] = trackedBlock{hash: latest.Hash(), inclusionTime: chain.BlockTime(latest)}
+			} else if hasSeenBlock && latestNum > maxSeenBlock && latest.Hash() == finalized.Hash() {
+				ttfSamples = append(ttfSamples, stalenessSec)
+				fundingAges = append(fundingAges, max(0, stalenessSec))
 			}
 			if !hasSeenBlock || latestNum > maxSeenBlock {
 				maxSeenBlock = latestNum
@@ -402,8 +409,9 @@ func sampleFinality(ctx context.Context, reader finalityHeaderReader, opts final
 			}
 
 			resolvedMaxStr := ""
-			if resolvedMaxTTF != nil {
-				resolvedMaxStr = strconv.FormatFloat(*resolvedMaxTTF, 'f', 3, 64)
+			resolved := ttfSamples[before:]
+			if len(resolved) > 0 {
+				resolvedMaxStr = strconv.FormatFloat(slices.Max(resolved), 'f', 3, 64)
 			}
 			if writeErr := csvOut.writeRow([]string{
 				sampleNow.Format(time.RFC3339Nano), "ok",
@@ -412,10 +420,10 @@ func sampleFinality(ctx context.Context, reader finalityHeaderReader, opts final
 				strconv.FormatUint(latestNum-finNum, 10),
 				strconv.FormatFloat(lagSec, 'f', 3, 64),
 				strconv.FormatFloat(stalenessSec, 'f', 3, 64),
-				strconv.Itoa(len(resolvedNums)),
+				strconv.Itoa(len(resolved)),
 				resolvedMaxStr,
 				strconv.FormatBool(gapDetected),
-				"",
+				"", latest.Hash().Hex(), finalized.Hash().Hex(),
 			}); writeErr != nil {
 				csvErr = writeErr
 				break
@@ -439,8 +447,20 @@ func sampleFinality(ctx context.Context, reader finalityHeaderReader, opts final
 
 	endedAt := clock.Now().UTC()
 	failures := rpcErrors + anomalies
-	ttfSummary := summarizeMetric(ttfSamples, failures)
-	recMax, recP99, winErr := evaluateRecommendations(ttfSummary, opts.ExecutionBudget, opts.MinTerm)
+	ageSummary := summarizeMetric(fundingAges, failures)
+	recordUnfinished()
+	recMax, recP99, boundsErr := evaluateRecommendations(ageSummary, opts.ExecutionBudget, opts.MinTerm)
+	winErr := boundsErr
+	switch {
+	case !completed:
+		winErr = errors.New("incomplete finality measurement")
+	case boundsErr != nil:
+		// Keep the contract error even if the sample also ended in a stall.
+	case endedAt.Sub(lastSuccessAt) > 3*opts.Interval:
+		winErr = errors.New("finality measurement ended in a sampling gap")
+	case unfinishedWait > 0 && unfinishedWait+float64(ceilDurationSeconds(opts.ExecutionBudget)) >= float64(*recMax):
+		winErr = fmt.Errorf("unfinished wait of at least %.3fs plus execution budget consumes the %ds window from completed waits", unfinishedWait, *recMax)
+	}
 
 	summary := finalitySummary{
 		ChainID:                          opts.ChainID,
@@ -462,11 +482,14 @@ func sampleFinality(ctx context.Context, reader finalityHeaderReader, opts final
 		DroppedTrackedBlocks:             droppedTracked,
 		UnfinalizedTrackedBlocks:         uint64(len(tracked)),
 		TimestampLagSeconds:              summarizeMetric(lagSamples, failures),
-		TimeToFinalitySeconds:            ttfSummary,
+		TimeToFinalitySeconds:            summarizeMetric(ttfSamples, failures),
+		FundingAgeSeconds:                ageSummary,
 		HeadStalenessSeconds:             summarizeMetric(stalenessSamples, failures),
 		RecommendedRequestTimeoutSeconds: recMax,
 		RecommendedP99TimeoutSeconds:     recP99,
 		MinTermSeconds:                   nonnegativeUint64(int64(opts.MinTerm / time.Second)),
+		UnfinishedWaitLowerBoundSeconds:  unfinishedWait,
+		WindowWithinContractBounds:       boundsErr == nil,
 		WindowValid:                      winErr == nil,
 	}
 	if winErr != nil {
@@ -550,8 +573,10 @@ func roundUpToMinute(seconds int64) uint64 {
 	return ((u + 59) / 60) * 60
 }
 
-func recommendTimeoutSeconds(ttfSeconds float64, budget time.Duration) uint64 {
-	raw := int64(math.Ceil(ttfSeconds)) + ceilDurationSeconds(budget)
+func recommendTimeoutSeconds(ageSeconds float64, budget time.Duration) uint64 {
+	// Fresh quotes need strictly more than the budget remaining. At an
+	// exact minute boundary the previous estimate failed its own preflight.
+	raw := int64(math.Floor(ageSeconds)) + 1 + ceilDurationSeconds(budget)
 	return roundUpToMinute(raw)
 }
 
@@ -571,12 +596,12 @@ func validateRecommendedWindow(window, minTerm time.Duration) error {
 	return nil
 }
 
-func evaluateRecommendations(ttf finalityMetricSummary, budget, minTerm time.Duration) (*uint64, *uint64, error) {
-	if ttf.Count == 0 || ttf.Max == nil || ttf.P99 == nil {
+func evaluateRecommendations(age finalityMetricSummary, budget, minTerm time.Duration) (*uint64, *uint64, error) {
+	if age.Count == 0 || age.Max == nil || age.P99 == nil {
 		return nil, nil, errors.New("no finalized tracked blocks to size request_timeout")
 	}
-	maxRec := recommendTimeoutSeconds(*ttf.Max, budget)
-	p99Rec := recommendTimeoutSeconds(*ttf.P99, budget)
+	maxRec := recommendTimeoutSeconds(*age.Max, budget)
+	p99Rec := recommendTimeoutSeconds(*age.P99, budget)
 	if maxRec > math.MaxInt64/uint64(time.Second) {
 		return &maxRec, &p99Rec, errors.New("recommended request_timeout overflows duration")
 	}

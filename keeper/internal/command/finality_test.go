@@ -233,6 +233,41 @@ func TestFinalitySamplerCountsHeadBehindFinalizedAsAnomaly(t *testing.T) {
 	assertFloatPtr(t, "ttf p50", summary.TimeToFinalitySeconds.P50, 15)
 }
 
+func TestFinalitySamplerRejectsConflictingHeadsAtOneHeight(t *testing.T) {
+	t.Parallel()
+	clock := newFakeFinalityClock()
+	base := nonnegativeUint64(clock.Now().Unix())
+	reader := &fakeHeaderReader{chainID: big.NewInt(99801), clock: clock, ticks: []headerTick{
+		{finalized: makeHeader(9, base), latest: makeHeader(10, base, 1)},
+		// If trusted, each of these pairs would resolve the tracked height too early.
+		{finalized: makeHeader(10, base, 1), latest: makeHeader(10, base, 2)},
+		{finalized: makeHeader(10, base, 1), latest: makeHeader(10, base+1, 1)},
+		{finalized: makeHeader(10, base, 1), latest: makeHeader(10, base, 1)},
+	}}
+	opts := finalityOptions{
+		ChainID: 99801, RPCTimeout: time.Second, Duration: 20 * time.Second, Interval: 5 * time.Second,
+		ExecutionBudget: 67 * time.Second, MinTerm: 72 * time.Hour, CSVPath: filepath.Join(t.TempDir(), "samples.csv"),
+	}
+	summary, _, err := sampleFinality(t.Context(), reader, opts, clock, nil)
+	if err != nil || summary.Anomalies != 2 || summary.SamplesSucceeded != 2 || summary.TimeToFinalitySeconds.Count != 1 {
+		t.Fatalf("unexpected head pair accounting: %+v, %v", summary, err)
+	}
+	assertFloatPtr(t, "TTF", summary.TimeToFinalitySeconds.Max, 15)
+	raw, err := os.ReadFile(opts.CSVPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := csv.NewReader(bytes.NewReader(raw)).ReadAll()
+	if err != nil || len(rows) != 5 {
+		t.Fatalf("read samples: %v, %v", rows, err)
+	}
+	for _, row := range rows[2:4] {
+		if row[1] != "anomaly" || row[9] != "0" || !strings.Contains(row[12], "hash") || row[13] == row[14] {
+			t.Fatalf("expected conflicting hashes and zero completions: %v", row)
+		}
+	}
+}
+
 func TestFinalitySamplerCountsRPCErrorsWithoutAborting(t *testing.T) {
 	t.Parallel()
 	clock := newFakeFinalityClock()
@@ -371,12 +406,12 @@ func TestFinalitySamplerTracksBlocksForTimeToFinality(t *testing.T) {
 			// t+15s: track #12 (T=base+17 -> sequencer 2s ahead of host clock, testing signed negative staleness).
 			{finalized: makeHeader(9, base-2), latest: makeHeader(12, base+17, 0x03)},
 			// t+20s: finalized jumps to #12, finalizing both #10 (TTF = 20-8 = 12s) and #12 (TTF = 20-17 = 3s);
-			// also tracks #15 which remains unfinalized at run end.
-			{finalized: makeHeader(12, base+17), latest: makeHeader(15, base+20, 0x04)},
-			// t+25s: finalized reaches #15 with block time ahead of wall clock -> signed negative TTF test via #16.
-			{finalized: makeHeader(12, base+17), latest: makeHeader(16, base+28, 0x05)},
+			// also track #15 until t+30s.
+			{finalized: makeHeader(12, base+17, 0x03), latest: makeHeader(15, base+20, 0x04)},
+			// t+25s: still finalized at #12. New head #16 is ahead of the host clock.
+			{finalized: makeHeader(12, base+17, 0x03), latest: makeHeader(16, base+28, 0x05)},
 			// t+30s: finalized jumps to #16 (TTF for #15 = 30-20 = 10s, TTF for #16 = 30-28 = 2s); track #20 (stays unfinalized).
-			{finalized: makeHeader(16, base+28), latest: makeHeader(20, base+30, 0x06)},
+			{finalized: makeHeader(16, base+28, 0x05), latest: makeHeader(20, base+30, 0x06)},
 		},
 	}
 	opts := finalityOptions{
@@ -534,7 +569,14 @@ func TestRecommendedWindow(t *testing.T) {
 		t.Fatalf("recommendTimeoutSeconds(3534, 67s) = %d, want 3660", got)
 	}
 
-	// Contract bounds check (FloorMarket.sol:424): [30s, 1h] and strictly below minTerm.
+	// The keeper requires strictly more than the execution budget to start.
+	for wait, want := range map[float64]uint64{52.99: 120, 53: 180, 3533: 3660} {
+		if got := recommendTimeoutSeconds(wait, 67*time.Second); got != want {
+			t.Fatalf("recommendTimeoutSeconds(%v, 67s) = %d, want %d", wait, got, want)
+		}
+	}
+
+	// Contract bounds check: [30s, 1h] and strictly below minTerm.
 	for _, tc := range []struct {
 		name    string
 		window  time.Duration
@@ -548,7 +590,7 @@ func TestRecommendedWindow(t *testing.T) {
 		{"3660s pushed past 1h by rounding rejected", 3660 * time.Second, 72 * time.Hour, true},
 		{"3600s equal to minTerm rejected", 3600 * time.Second, 3600 * time.Second, true},
 		{"1800s equal to minTerm rejected", 1800 * time.Second, 1800 * time.Second, true},
-		{"1799s below 1800s minTerm accepted", 1799 * time.Second, 1800 * time.Second, false},
+		{"3599s below 1h minTerm accepted", 3599 * time.Second, time.Hour, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -761,6 +803,7 @@ func TestMeasureFinalityConfigRequiresNoMarketAndNormalValidationUnchanged(t *te
 		{"non-positive rpc_timeout", func(c *config) { c.RPCTimeout = 0 }},
 		{"non-positive poll_interval", func(c *config) { c.PollInterval = 0 }},
 		{"sub-second signature_ttl", func(c *config) { c.SignatureTTL = 500 * time.Millisecond }},
+		{"overflowing budget", func(c *config) { c.QuoteTTL = time.Duration(math.MaxInt64) }},
 		{"sub-second quote_ttl", func(c *config) { c.QuoteTTL = 500 * time.Millisecond }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -897,8 +940,8 @@ func TestMeasureFinalityPrintsPartialSummaryOnCancel(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled run err = %v, want context.Canceled", err)
 	}
-	if summary.Completed {
-		t.Fatal("partial summary reported completed=true")
+	if summary.Completed || summary.WindowValid {
+		t.Fatal("partial summary reported a complete measurement or valid window")
 	}
 	if summary.SamplesAttempted != 2 || summary.SamplesSucceeded != 2 {
 		t.Fatalf("partial counts = attempted:%d succeeded:%d, want 2 and 2",
@@ -934,6 +977,9 @@ func TestParseMeasureFinalityArgs(t *testing.T) {
 		{"non-positive duration", []string{"--duration", "0s"}},
 		{"interval exceeds duration", []string{"--duration", "4s", "--interval", "5s"}},
 		{"non-positive interval", []string{"--duration", "1m", "--interval", "0s"}},
+		{"short min-term", []string{"--duration", "1m", "--min-term", "30m"}},
+		{"fractional min-term", []string{"--duration", "1m", "--min-term", "1h0.1s"}},
+		{"long min-term", []string{"--duration", "1m", "--min-term", "721h"}},
 		{"non-positive min-term", []string{"--duration", "1m", "--min-term", "0s"}},
 		{"unexpected positional arg", []string{"--duration", "1m", "extra"}},
 		{"unknown flag", []string{"--duration", "1m", "--bogus"}},
@@ -944,5 +990,109 @@ func TestParseMeasureFinalityArgs(t *testing.T) {
 				t.Fatalf("parseMeasureFinalityArgs(%v) succeeded, want error", tc.args)
 			}
 		})
+	}
+}
+func TestFinalitySamplerCannotEndorseWindowExceededByUnfinishedWait(t *testing.T) {
+	t.Parallel()
+	for _, gap := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gap=%t", gap), func(t *testing.T) {
+			t.Parallel()
+			clock := newFakeFinalityClock()
+			base := nonnegativeUint64(clock.Now().Unix())
+			// A five-second completion would suggest 120s. The next height
+			// has already waited 65s before the last good sample.
+			ticks := []headerTick{{finalized: makeHeader(1, base-1), latest: makeHeader(2, base)}}
+			for i := uint64(1); i <= 14; i++ {
+				ticks = append(ticks, headerTick{finalized: makeHeader(2, base), latest: makeHeader(2+i, base+i*5)})
+			}
+			if gap {
+				for range 3 {
+					ticks = append(ticks, headerTick{finalizedErr: errors.New("offline")})
+				}
+				ticks = append(ticks, headerTick{finalized: makeHeader(18, base+85), latest: makeHeader(19, base+90)})
+			}
+			reader := &fakeHeaderReader{chainID: big.NewInt(99801), ticks: ticks, clock: clock}
+			opts := finalityOptions{
+				ChainID: 99801, RPCTimeout: time.Second, Duration: time.Duration(len(ticks)) * 5 * time.Second,
+				Interval: 5 * time.Second, ExecutionBudget: 67 * time.Second, MinTerm: 72 * time.Hour,
+			}
+			summary, ran, err := sampleFinality(t.Context(), reader, opts, clock, nil)
+			if !ran || !summary.Completed || err == nil || summary.WindowValid || summary.WindowError == "" {
+				t.Fatalf("unfinished wait did not invalidate the window: %+v, %v", summary, err)
+			}
+			assertFloatPtr(t, "completed maximum", summary.TimeToFinalitySeconds.Max, 5)
+			if !summary.WindowWithinContractBounds || summary.UnfinishedWaitLowerBoundSeconds != 65 {
+				t.Fatalf("bound includes gap or loses observed wait: %+v", summary)
+			}
+		})
+	}
+}
+
+func TestFinalitySamplerSkipsKnownDisplacedHeadAndCountsAlreadyFinalCSV(t *testing.T) {
+	t.Parallel()
+	clock := newFakeFinalityClock()
+	base := nonnegativeUint64(clock.Now().Unix())
+	reader := &fakeHeaderReader{chainID: big.NewInt(99801), clock: clock, ticks: []headerTick{
+		{finalized: makeHeader(1, base-2), latest: makeHeader(2, base, 1)},
+		{finalized: makeHeader(2, base+4, 2), latest: makeHeader(2, base+4, 2)},
+		{finalized: makeHeader(3, base+9), latest: makeHeader(3, base+9)},
+	}}
+	opts := finalityOptions{
+		ChainID: 99801, RPCTimeout: time.Second, Duration: 15 * time.Second, Interval: 5 * time.Second,
+		ExecutionBudget: 67 * time.Second, MinTerm: 72 * time.Hour, CSVPath: filepath.Join(t.TempDir(), "samples.csv"),
+	}
+	summary, _, err := sampleFinality(t.Context(), reader, opts, clock, nil)
+	if err != nil || summary.TimeToFinalitySeconds.Count != 1 || summary.DroppedTrackedBlocks != 1 {
+		t.Fatalf("displaced height counted as a completion: %+v, %v", summary, err)
+	}
+	assertFloatPtr(t, "maximum", summary.TimeToFinalitySeconds.Max, 1)
+	raw, err := os.ReadFile(opts.CSVPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := csv.NewReader(bytes.NewReader(raw)).ReadAll()
+	if err != nil || len(rows) != 4 || rows[2][9] != "0" || rows[3][9] != "1" || rows[3][10] != "1.000" ||
+		len(rows[0]) != 15 || rows[1][13] != reader.ticks[0].latest.Hash().Hex() || rows[2][14] != reader.ticks[1].finalized.Hash().Hex() {
+		t.Fatalf("CSV completions disagree with summary: %v, %v", rows, err)
+	}
+}
+
+func TestFinalitySamplerRejectsTerminalRPCOutage(t *testing.T) {
+	t.Parallel()
+	clock := newFakeFinalityClock()
+	base := nonnegativeUint64(clock.Now().Unix())
+	reader := &fakeHeaderReader{chainID: big.NewInt(99801), clock: clock, ticks: []headerTick{
+		{finalized: makeHeader(1, base), latest: makeHeader(2, base)},
+		{finalized: makeHeader(2, base), latest: makeHeader(3, base+5)},
+		{finalizedErr: errors.New("offline")},
+	}}
+	opts := finalityOptions{ChainID: 99801, RPCTimeout: time.Second, Duration: 30 * time.Second,
+		Interval: 5 * time.Second, ExecutionBudget: 67 * time.Second, MinTerm: 72 * time.Hour}
+	summary, _, err := sampleFinality(t.Context(), reader, opts, clock, nil)
+	if err == nil || summary.WindowValid || !summary.WindowWithinContractBounds || !strings.Contains(summary.WindowError, "sampling gap") {
+		t.Fatalf("outage after last good observation: %+v, %v", summary, err)
+	}
+}
+
+func TestRecommendationUsesLaterClockAndPreservesWallTime(t *testing.T) {
+	t.Parallel()
+	clock := newFakeFinalityClock()
+	base := nonnegativeUint64(clock.Now().Unix())
+	reader := &fakeHeaderReader{chainID: big.NewInt(99801), clock: clock, ticks: []headerTick{
+		{finalized: makeHeader(1, base-1), latest: makeHeader(2, base)},
+		{finalized: makeHeader(2, base), latest: makeHeader(3, base+55)},
+	}}
+	opts := finalityOptions{ChainID: 99801, RPCTimeout: time.Second, Duration: 10 * time.Second,
+		Interval: 5 * time.Second, ExecutionBudget: 67 * time.Second, MinTerm: 72 * time.Hour}
+	summary, _, err := sampleFinality(t.Context(), reader, opts, clock, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFloatPtr(t, "wall time", summary.TimeToFinalitySeconds.Max, 5)
+	assertFloatPtr(t, "funding age", summary.FundingAgeSeconds.Max, 55)
+	// At observation 55 chain seconds have already elapsed. 120s leaves
+	// only 65s on the clock used to admit fresh hedge quotes.
+	if recommendation := summary.RecommendedRequestTimeoutSeconds; recommendation == nil || *recommendation != 180 {
+		t.Fatalf("recommendation ignores chain age: %+v", summary)
 	}
 }

@@ -2176,9 +2176,9 @@ func TestAnvilMeasureFinality(t *testing.T) {
 	if summary.ExecutionBudgetSeconds != 67 {
 		t.Fatalf("execution_budget_seconds = %d, want 67", summary.ExecutionBudgetSeconds)
 	}
-	wantRecommended := recommendTimeoutSeconds(*summary.TimeToFinalitySeconds.Max, 67*time.Second)
-	if summary.RecommendedRequestTimeoutSeconds == nil || *summary.RecommendedRequestTimeoutSeconds != wantRecommended || *summary.RecommendedRequestTimeoutSeconds != 120 {
-		t.Fatalf("recommended = %v, want %d (120 on anvil)", summary.RecommendedRequestTimeoutSeconds, wantRecommended)
+	// A positive wait of at most 53s plus the 67s budget rounds to two minutes.
+	if *summary.TimeToFinalitySeconds.Max >= 53 || summary.RecommendedRequestTimeoutSeconds == nil || *summary.RecommendedRequestTimeoutSeconds != 120 {
+		t.Fatalf("Anvil max wait %.3fs, recommended = %v, want 120 seconds", *summary.TimeToFinalitySeconds.Max, summary.RecommendedRequestTimeoutSeconds)
 	}
 	if !summary.WindowValid {
 		t.Fatalf("window_valid = false: %q", summary.WindowError)
