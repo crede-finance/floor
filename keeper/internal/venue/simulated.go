@@ -145,11 +145,8 @@ func minTime(a, b time.Time) time.Time {
 
 // Buy records at most one execution for a purchase ID before its deadline.
 func (v SimulatedVenue) Buy(ctx context.Context, id PurchaseID, spec PutSpec, q Quote, executeBefore time.Time) (Fill, error) {
-	if err := checkPut(spec); err != nil {
-		return Fill{}, err
-	}
-	if id == (PurchaseID{}) || q.Premium == nil || q.Premium.Sign() < 0 || q.Premium.BitLen() > 256 {
-		return Fill{}, errors.New("invalid simulated order")
+	if id == (PurchaseID{}) {
+		return Fill{}, errors.New("invalid simulated purchase ID")
 	}
 	ref := id.SimulatedSettlementRef()
 	var execution simulatedExecution
@@ -160,6 +157,14 @@ func (v SimulatedVenue) Buy(ctx context.Context, id PurchaseID, spec PutSpec, q 
 		}
 		if found {
 			return nil
+		}
+		// Current terms and quote rules only govern new orders. A retry
+		// must return the recorded outcome even if the schedule changed.
+		if err := checkPut(spec); err != nil {
+			return err
+		}
+		if q.Premium == nil || q.Premium.Sign() < 0 || q.Premium.BitLen() > 256 {
+			return errors.New("invalid simulated order")
 		}
 		if q.SettlementRelay == (common.Address{}) {
 			// Legacy saved quotes cannot safely be retried against an unknown relay.

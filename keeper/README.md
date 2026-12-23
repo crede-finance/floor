@@ -67,7 +67,8 @@ journal formats without a market scope. Quarantined entries remain under `orphan
 3. **The venue** owns execution, terms, premium, relay pin and settlement credit. **The journal**
    owns authorized attempts, deadlines, signed bytes, nonce history and retry progress. If a
    process stopped after execution, recover that same purchase by ID before any retry. The SIM
-   venue writes separately in the shared file. Replaying logs cannot recreate a lost SIM execution.
+   venue returns the stored outcome for a repeated ID even if the expiry schedule has changed.
+   It writes separately in the shared file. Replaying logs cannot recreate a lost SIM execution.
    An empty replacement database cannot prove that a purchase never happened.
 4. Restore the matching state, correct the scan start and run the upgrade above. Allow discovery
    to catch up over multiple passes for long histories. A pending request with a verified fill needs
@@ -100,15 +101,18 @@ block before those submissions can resume.
 
 Optional CSVs use the header `underlying,strike,expiry,quantity,premium`. Strike uses 1e18 price units, expiry uses RFC 3339, quantity uses collateral base units and premium uses USDC base units. A CSV row must match all put terms and the quantity. Without a matching row the simulator prices the put from a fresh relay mark, the configured implied volatility and the spread. A quote expiring before an execution can be refreshed after reconciliation while the funding window is still open.
 
-The [simulator](internal/venue/simulated.go) checks the equity expiry clock at CSV load, quote and purchase. It uses 16:00 New York time, normally 20:00 UTC in daylight time and 21:00 UTC in standard time. Eight previously listed NVDA dates in 2026 retained 20:00 UTC. For example, December 17 expires at 21:00 UTC and December 25 at 20:00 UTC. See [Hypercall's settlement rules](https://docs.hypercall.xyz/docs/venue-rules/oracles/). This offline check does not establish that a given date, strike or quantity trades.
+The [simulator](internal/venue/simulated.go) checks the equity expiry clock when loading a CSV, quoting a put or making a new purchase. It uses 16:00 New York time, normally 20:00 UTC in daylight time and 21:00 UTC in standard time. Eight previously listed NVDA dates in 2026 retained 20:00 UTC. For example, December 17 expires at 21:00 UTC and December 25 at 20:00 UTC. See [Hypercall's settlement rules](https://docs.hypercall.xyz/docs/venue-rules/oracles/). This offline check does not establish that a given date, strike or quantity trades.
 
 Check older CSVs against the exact instrument expiry before reusing them. A mismatched row stops loading. Never shift a recorded execution to a new hour. Reconciliation and settlement use the original fill's expiry and pinned relay.
 
 At expiry the simulator waits for complete finalized history from the pinned relay. It uses the
 latest eligible observation at or before expiry, no more than 60 seconds old. Incomplete history
 retries. Complete history with no eligible mark uses the strike, producing zero simulated payoff.
-A verified zero price instead pays the full floor value. A static heartbeat can keep a constant
-test price fresh. It supplies no evidence of a tradable market.
+A static heartbeat can keep a constant test price fresh. It supplies no evidence of a tradable market.
+
+The generic settlement interface supports a full-floor payoff when a venue explicitly verifies a
+zero price. The current SIM path cannot produce that outcome. The [relay](../contracts/src/views/RelayedView.sol)
+rejects zero prices, and the simulator ignores all nonpositive observations.
 
 ## Elysium testnet finality
 

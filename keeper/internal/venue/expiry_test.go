@@ -74,7 +74,8 @@ func TestLegacySimulatedFillRetainsItsExpiry(t *testing.T) {
 	id, relay := PurchaseID{1}, common.Address{1}
 	ref := id.SimulatedSettlementRef()
 	old := simulatedExecution{Relay: relay, Fill: Fill{Venue: SimulatedVenueTag, Ref: ref, ExecutionID: ref,
-		Underlying: "NVDA", OptionType: OptionTypePut, Strike: big.NewInt(90), Quantity: big.NewInt(1), Expiry: expiry}}
+		Underlying: "NVDA", OptionType: OptionTypePut, Strike: big.NewInt(90), Quantity: big.NewInt(1), Expiry: expiry,
+		Premium: big.NewInt(7), FilledAt: expiry.Add(-time.Hour)}}
 	v := SimulatedVenue{Store: store.New(path)}
 	if err := v.Store.Update(ctx, func(tx store.Tx) error { return tx.Put(v.bucket(), ref, old) }); err != nil {
 		t.Fatal(err)
@@ -84,6 +85,14 @@ func TestLegacySimulatedFillRetainsItsExpiry(t *testing.T) {
 	}}}
 	if fill, err := restarted.LookupPurchase(ctx, id); err != nil || !fill.Expiry.Equal(expiry) {
 		t.Fatalf("recover legacy fill: %+v, %v", fill, err)
+	}
+	spec := PutSpec{"NVDA", old.Fill.Strike, expiry, old.Fill.Quantity}
+	for _, q := range []Quote{{Premium: big.NewInt(8), ValidUntil: expiry, SettlementRelay: common.Address{2}}, {}} {
+		fill, err := restarted.Buy(ctx, id, spec, q, expiry)
+		if err != nil || fill.Ref != ref || fill.ExecutionID != ref || fill.SettlementRelay != relay ||
+			!fill.Expiry.Equal(expiry) || !fill.FilledAt.Equal(old.Fill.FilledAt) || fill.Premium.Cmp(old.Fill.Premium) != 0 {
+			t.Fatalf("retry must return the original execution: %+v, %v", fill, err)
+		}
 	}
 	if s, err := restarted.Settlement(ctx, ref); err != nil || !s.SettledAt.Equal(expiry) || s.Price.Int64() != 70 {
 		t.Fatalf("settle legacy fill at original instant: %+v, %v", s, err)
