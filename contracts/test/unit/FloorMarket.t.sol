@@ -181,8 +181,14 @@ contract FloorMarketTest is FloorFixture {
         _market.requestLoan(COLLATERAL, 96e18, expiry, PRINCIPAL, MAX_PREMIUM, limits);
         vm.expectPartialRevert(IFloorMarket.PerLoanCapExceeded.selector);
         _market.requestLoan(COLLATERAL, STRIKE, expiry, 10_001 * UNIT, MAX_PREMIUM, limits);
-        vm.expectPartialRevert(IFloorMarket.RepaymentAboveCap.selector);
-        _market.requestLoan(COLLATERAL, STRIKE, expiry, 8550 * UNIT, MAX_PREMIUM, limits);
+        // Allow the full seven-day repayment so only the market cap can reject it.
+        IFloorMarket.RequestLimits memory atCap = _quotedLimits();
+        atCap.maxRepayment = 8_566_397_261;
+        vm.expectRevert(
+            abi.encodeWithSelector(IFloorMarket.RepaymentAboveCap.selector, atCap.maxRepayment, 8550 * UNIT)
+        );
+        vm.prank(_borrower);
+        _market.requestLoan(COLLATERAL, STRIKE, expiry, 8550 * UNIT, MAX_PREMIUM, atCap);
 
         _request(MAX_PREMIUM);
         IFloorMarket.Params memory p = _market.params();

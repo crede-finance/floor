@@ -59,7 +59,7 @@ FloorMarketTest:test_rejectsInvalidDeploymentAndTreasuryAddresses() (gas: 227812
 FloorMarketTest:test_repaidLoanCreditsSettlementFromAcceptedTreasury() (gas: 1412380)
 FloorMarketTest:test_repaidLoansStillNeedTreasuryCapacityUntilSettlement() (gas: 2273042)
 FloorMarketTest:test_repayAtGraceEndUsesSnapshotAndCreditsHeldSettlement() (gas: 1816075)
-FloorMarketTest:test_requestRejectsInvalidTermsCollateralAndCaps() (gas: 951625)
+FloorMarketTest:test_requestRejectsInvalidTermsCollateralAndCaps() (gas: 955750)
 FloorMarketTest:test_requestRejectsStaleFutureAndUnavailableMarks() (gas: 336110)
 FloorMarketTest:test_settlementWindowsAndSingleUse() (gas: 1408607)
 FloorMarketTest:test_thinAuctionCanRewardDefaultEvenWhenThePutPays() (gas: 1860681)
