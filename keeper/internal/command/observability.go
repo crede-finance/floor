@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,49 +59,52 @@ func redactRPCString(endpoint, value string) string {
 	if err != nil {
 		return value
 	}
+	hostname := parsed.Hostname()
+	secrets := []string{parsed.Host, hostname}
 	if parsed.User != nil {
-		if pw, ok := parsed.User.Password(); ok && pw != "" {
-			if userinfo := parsed.User.String(); userinfo != "" {
-				value = strings.ReplaceAll(value, userinfo, "[REDACTED]")
-			}
-			for _, form := range []string{pw, url.QueryEscape(pw), url.PathEscape(pw)} {
-				value = strings.ReplaceAll(value, form, "[REDACTED]")
+		// Providers can echo just the username, including an API key used
+		// without a password.
+		password, _ := parsed.User.Password()
+		secrets = append(secrets, parsed.User.String())
+		for _, secret := range []string{parsed.User.Username(), password} {
+			if secret != "" {
+				secrets = append(secrets, secret, url.User(secret).String(), url.QueryEscape(secret), url.PathEscape(secret))
 			}
 		}
 	}
 	if parsed.RawQuery != "" {
-		for _, form := range []string{parsed.RawQuery, url.QueryEscape(parsed.RawQuery)} {
-			value = strings.ReplaceAll(value, form, "[REDACTED]")
-		}
+		secrets = append(secrets, parsed.RawQuery, url.QueryEscape(parsed.RawQuery))
 		for _, vals := range parsed.Query() {
 			for _, v := range vals {
 				if len(v) >= 3 {
-					for _, form := range []string{v, url.QueryEscape(v)} {
-						value = strings.ReplaceAll(value, form, "[REDACTED]")
-					}
+					secrets = append(secrets, v, url.QueryEscape(v))
 				}
 			}
 		}
 	}
 	if len(parsed.Path) > 1 {
-		for _, form := range []string{parsed.Path, parsed.EscapedPath()} {
-			if len(form) > 1 {
-				value = strings.ReplaceAll(value, form, "/[REDACTED]")
-			}
-		}
+		secrets = append(secrets, parsed.Path, parsed.EscapedPath())
 		for seg := range strings.SplitSeq(strings.Trim(parsed.Path, "/"), "/") {
 			if len(seg) >= 4 {
-				value = strings.ReplaceAll(value, seg, "[REDACTED]")
+				secrets = append(secrets, seg)
 			}
 		}
 	}
-	if parsed.Host != "" {
-		value = strings.ReplaceAll(value, parsed.Host, "[RPC HOST]")
+	// Match the longest credential or host first. Otherwise a username
+	// shared with a longer value can leave its suffix visible.
+	slices.SortFunc(secrets, func(a, b string) int { return len(b) - len(a) })
+	pairs := make([]string, 0, 2*len(secrets))
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		mask := "[REDACTED]"
+		if secret == parsed.Host || secret == hostname {
+			mask = "[RPC HOST]"
+		}
+		pairs = append(pairs, secret, mask)
 	}
-	if host := parsed.Hostname(); host != "" {
-		value = strings.ReplaceAll(value, host, "[RPC HOST]")
-	}
-	return value
+	return strings.NewReplacer(pairs...).Replace(value)
 }
 
 func redactRPC(endpoint string) func([]string, slog.Attr) slog.Attr {

@@ -59,6 +59,22 @@ func TestRPCSecretsAreRedactedFromLogAttributes(t *testing.T) {
 	}
 }
 
+func TestRPCUsernameOverlappingOtherCredentials(t *testing.T) {
+	t.Parallel()
+	endpoint := (&url.URL{
+		Scheme: "https", Host: "provider.example.test:8545", User: url.UserPassword("provider", "provider-password"),
+		Path: "/api/provider-path-key", RawQuery: "token=provider-query-key",
+	}).String()
+	for _, echo := range []string{"provider", "provider-password", "provider-path-key", "provider-query-key"} {
+		if got := redactRPCString(endpoint, "quota exceeded for "+echo); got != "quota exceeded for [REDACTED]" {
+			t.Error("overlapping RPC credentials were only partially masked")
+		}
+	}
+	if got := redactRPCString(endpoint, "dial provider.example.test:8545"); got != "dial [RPC HOST]" {
+		t.Error("RPC username obscured only part of the host")
+	}
+}
+
 func TestKeyFileMustHaveOwnerOnlyPermissions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "anvil.key")
 	// Disposable test scalar, never a deployment key.
