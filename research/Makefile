@@ -14,8 +14,8 @@ setup: ## Create .venv from uv.lock exactly (--locked fails if the lock is stale
 build: ## Nothing to build; kept so root `make build` works
 	@echo "research: nothing to build"
 
-test: ## No tests yet; no-op until research code lands
-	@echo "research: no tests yet"
+test: ## Test offline height replay and funding windows
+	$(UV) run --locked python -m unittest
 
 lint: ## No linter configured yet; no-op
 	@echo "research: no linter configured"
@@ -23,7 +23,7 @@ lint: ## No linter configured yet; no-op
 fmt: ## No formatter configured yet; no-op
 	@echo "research: no formatter configured"
 
-check: setup ## CI gate (ci.yml runs this target): locked sync, assert Python is 3.15
+check: setup test ## CI gate (ci.yml runs this target): locked sync, assert Python is 3.15
 	$(UV) run python -c "import sys; assert sys.version_info[:2] == (3, 15), sys.version"
 
 shell: ## Run a script in the locked env: make shell CMD="python script.py"
