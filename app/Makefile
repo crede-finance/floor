@@ -26,14 +26,14 @@ typecheck: ## tsc -b --noEmit
 lint: ## oxlint
 	$(PNPM) lint
 
-test: ## No test runner is configured
-	@echo "app: no tests yet"
+test: ## Check the lightpaper examples against the local simulator
+	node --test quote.test.mjs
 
 fmt: ## No formatter configured yet; no-op
 	@echo "app: no formatter configured"
 
-check: ## CI gate (ci.yml runs this target): frozen install, typecheck, lint, build
-	$(MAKE) setup typecheck lint build
+check: ## CI gate (ci.yml runs this target): frozen install, tests, lint, typechecked build
+	$(MAKE) setup test lint build
 
 clean: ## Remove dist/ and node_modules/
 	rm -rf dist node_modules

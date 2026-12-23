@@ -1,44 +1,137 @@
 :root {
-  --bg: #ffffff;
-  --fg: #111111;
-  --badge-bg: #fde68a;
-  --badge-fg: #78350f;
-  font-family: system-ui, sans-serif;
-  color: var(--fg);
-  background: var(--bg);
+  font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --page: #f4f6f8;
+  --card: #fff;
+  --ink: #14202b;
+  --muted: #51606e;
+  --rule: #d5dce3;
+  --control: #7b8a98;
+  --borrower: #5e1782;
+  --lender: #226dc3;
+  color: var(--ink);
+  background: var(--page);
+  scroll-padding-top: 6rem;
+  -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
 }
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #111111;
-    --fg: #eeeeee;
-    --badge-bg: #78350f;
-    --badge-fg: #fde68a;
-  }
-}
-
-body {
-  margin: 0;
-  background: var(--bg);
-}
-
-main {
-  max-width: 48rem;
-  margin: 0 auto;
-  padding: 1rem;
-}
-
-header {
+* { box-sizing: border-box }
+body, h1, h2, p, dl, dd { margin: 0 }
+main { width: min(1110px, 91%); margin: auto }
+header, footer, dl div, .wordmark, label {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
+  justify-content: space-between;
+  gap: .6rem;
 }
-
-.badge {
-  padding: 0.125rem 0.5rem;
-  border-radius: 0.25rem;
-  background: var(--badge-bg);
-  color: var(--badge-fg);
-  font-size: 0.8rem;
-  font-weight: 600;
+header { position: sticky; top: 0; z-index: 1; background: var(--page); padding: 1rem 0; border-bottom: 1px solid var(--rule) }
+[data-role=borrower] { --role: var(--borrower) }
+[data-role=lender] { --role: var(--lender) }
+.role { color: var(--role); font-weight: 550 }
+.role::before { content: '●'; margin-right: .4rem; font-size: .75rem }
+a { color: var(--ink); text-underline-offset: .22em }
+.definition { margin-top: .55rem; font-size: .95rem }
+figure { margin: 1.2rem 0 }
+figcaption { font-size: .85rem; color: var(--muted) }
+.primary { display: block; margin-top: 1rem; background: var(--role); color: var(--card); font-weight: 600; padding: .8rem 1.5rem }
+.primary:hover { background: var(--ink) }
+h1:focus { outline: none }
+.wordmark { font-weight: 720; font-size: 1.65rem; letter-spacing: -.05em }
+.mode, .eyebrow, .dates {
+  font: 500 .76rem/1.4 ui-monospace, Menlo, monospace;
+  text-transform: uppercase;
+  letter-spacing: .075em;
+}
+.mode { display: flex; align-items: center; gap: .6rem }
+.mode::before { content: ''; width: .56rem; height: .56rem; border-radius: 50%; background: var(--ink) }
+.eyebrow { color: var(--muted); margin-bottom: 1.1rem }
+.spread {
+  display: grid;
+  grid-template-columns: minmax(0, 1.24fr) minmax(365px, 1fr);
+  align-items: start;
+  gap: 1.8rem clamp(2.5rem, 7vw, 7rem);
+  margin: clamp(2rem, 4vw, 4rem) 0;
+}
+h1, h2 { font-family: Georgia, "Times New Roman", serif; font-weight: 400; text-wrap: balance }
+h1 { font-size: clamp(3rem, 5.3vw, 4.65rem); line-height: .99; letter-spacing: -.057em; margin-bottom: 1.1rem }
+h2 { font-size: clamp(1.55rem, 2.4vw, 2rem); letter-spacing: -.035em; line-height: 1.15 }
+p { color: var(--muted); max-width: 53ch }
+button, input { cursor: pointer; font: inherit; color: inherit }
+button { min-height: 44px; border-radius: 7px; background: transparent; padding: .6rem .8rem; border: 1px solid transparent }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px }
+.switch, .strikes { display: flex; gap: .4rem; margin-top: 1.5rem }
+.switch button { border-color: var(--control); font-size: .9rem; font-weight: 540 }
+.switch button:hover { border-color: var(--ink) }
+.switch button[aria-pressed=true], .strikes button[aria-pressed=true] {
+  border: 2px solid var(--role); color: var(--role); background: var(--card)
+}
+button[aria-pressed=true]::before { content: '✓ '; font-weight: 650 }
+.chart { display: block; width: 100%; margin: .65rem 0; fill: currentColor; font: 600 15px ui-monospace, monospace }
+.chart .gridline { stroke: var(--rule) }
+.chart .strike { stroke: #ad4d14; stroke-width: 1.5; stroke-dasharray: 6 4 }
+.chart .strike-label { fill: #993e08 }
+.chart .price { fill: none; stroke: var(--ink); stroke-width: 3; stroke-linejoin: round }
+.chart .dates { fill: var(--muted) }
+.bid { margin-bottom: 1.15rem }
+.bid label, .scale { display: flex; justify-content: space-between; font-weight: 540 }
+.bid strong { font-size: 1.25rem }
+.bid input { display: block; width: 100%; accent-color: var(--role); margin: 0; height: 44px }
+.scale { font-size: .78rem; color: var(--muted) }
+.choice {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  display: grid;
+  grid-template-columns: 1.24fr 1fr;
+  align-items: center;
+  gap: clamp(2rem, 6vw, 6rem);
+  background: var(--card); border: 1px solid var(--rule);
+  padding: clamp(1.2rem, 3vw, 2rem);
+  border-radius: 12px;
+}
+.choice h2 { font-size: clamp(1.4rem, 2.2vw, 1.85rem) }
+.choice dl { margin: 0 }
+.choice dl div:last-child { padding-top: .6rem; border-top: 1px solid var(--rule); font-weight: 650 }
+.choice p { font-size: .91rem; margin-top: .6rem }
+.result { border-top: 1px solid var(--rule); padding-top: 1.2rem }
+.result p { margin-top: .65rem }
+.ticket { padding: clamp(1.45rem, 3.2vw, 2.8rem); background: var(--card); border-radius: 12px; border: 1px solid var(--rule) }
+.ticket .eyebrow, .result .eyebrow { color: var(--role); font-weight: 650 }
+.strikes button { flex: 1; border-color: var(--control); font-size: 1.12rem; font-weight: 560 }
+.strikes button:hover { border-color: var(--role) }
+label { justify-content: start; font-size: .9rem; margin-top: 1rem; cursor: pointer }
+input { accent-color: var(--role); height: 18px; width: 18px; margin: 0 }
+dl { margin: 1.5rem 0; display: grid; gap: .68rem }
+.ticket dt { color: var(--muted) }
+dd { font-weight: 550 }
+.net { border-block: 1px dashed var(--rule); padding: 1.25rem 0; font-size: 1rem; color: var(--role) }
+.net strong { font-size: clamp(2.6rem, 4.6vw, 3.65rem); display: block; line-height: 1.15; letter-spacing: -.04em }
+.total { margin-top: .7rem }
+.ticket .total dt, .total dd { color: var(--role) }
+.ticket p { font-size: .9rem; color: var(--muted) }
+.marginal { margin-top: .85rem }
+.same-cash { margin-top: 1rem; font-size: .9rem }
+.same-cash summary { min-height: 44px; padding: .55rem 0; color: var(--ink); text-decoration: underline; text-underline-offset: .22em; cursor: pointer; font-weight: 550 }
+.same-cash p { margin-top: .6rem }
+.ratio { margin-top: -1.15rem }
+.terms { border-top: 1px solid var(--rule); padding-top: 1.2rem; margin-top: 1.35rem }
+footer { border-top: 1px solid var(--rule); padding: 1.3rem 0; font-size: .8rem; color: var(--muted); flex-wrap: wrap }
+@media (max-width: 830px) {
+  main { width: min(91%, 550px) }
+  .spread { grid-template-columns: 1fr; gap: 1.75rem }
+  .choice { grid-template-columns: 1fr; gap: .9rem; font-size: .92rem }
+  .switch button { flex: 1; padding-inline: .2rem; font-size: .82rem }
+  h1 { font-size: clamp(2.4rem, 10.5vw, 3.6rem) }
+  .chart, .chart .dates { font-size: 17px }
+  .ticket { font-size: .93rem }
+  header { flex-wrap: wrap; padding: .7rem 0; gap: .3rem }
+  .wordmark { font-size: 1.2rem }
+  .wordmark img { width: 24px; height: 24px }
+  .mode { font-size: .68rem; order: 1; width: 100% }
+  .primary { width: 100% }
+  .strikes button { padding-inline: .35rem }
+  .ticket { padding: 1.15rem }
+  .net strong { font-size: clamp(2.1rem, 11vw, 2.8rem) }
+  .switch { flex-wrap: wrap }
+  .switch button { white-space: nowrap; padding-inline: .4rem }
+  .bid label { align-items: baseline }
+  label { min-height: 44px }
 }
