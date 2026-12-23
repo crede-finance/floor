@@ -1,45 +1,79 @@
 # Floor on Elysium
 
-The stock bounced on Friday. Your collateral sold on Tuesday.
+**The stock bounced on Friday. Your collateral sold on Tuesday.**
 
-You borrowed because you wanted cash and still liked the trade. Then one ugly print made the decision for you. By the time the market agreed with you, you were already out.
+You needed cash for a week. You expected another trade to settle by Friday and wanted to keep your stock. Then the price fell from \$100 to \$70, through your lender’s \$75 liquidation line. By Friday it was back at \$95. Someone else got the rebound.
 
-**A seven-day loan should give you seven days.** Floor is a prototype for borrowing stablecoins against tokenized stocks on Elysium. Before a loan funds, Floor buys a put sized to the collateral and timed to the loan's expiry. The borrower pays the premium out of the advance. In return, a price drop alone can't force a sale during the term. Repay on time and get the collateral back, upside included.
+What would you have paid for the right to wait?
 
-You pick the strike from the puts you can actually buy. That choice determines how much protection you pay for and helps determine how much you can borrow. The quote tells you what lands in your wallet today and what you owe at maturity.
+Try the same week in [Floor Arcade](https://github.com/crede-finance/floor-arcade). Move the dip to another day and see which loan changes.
+
+Floor is a prototype for borrowing USDC against tokenized stock until a fixed expiry. A price move alone can’t force a sale during the term. In return, you pay for a put out of the loan proceeds. That gives the lender a way to recover some of the loss if the stock stays down and you don’t repay.
+
+All prices below are invented. The [local demo](README.md#try-the-same-loan-three-ways) uses mock assets and simulated puts. One signer reports the trade and its settlement.
 
 ## What the premium buys
 
-Say a stock starts the week at \$100. It trades at \$70 on Tuesday and closes Friday at \$95. If your lender sells your collateral at \$75, Friday's recovery belongs to whoever bought it. With a Floor loan due Friday, you can ride out Tuesday and repay as planned. A \$90 put would expire without paying. The premium still did its job. It bought protection that made it possible for the lender to give you the full term.
+A \$90 put pays the difference between \$90 and the stock’s settlement price when that price is lower. At \$95 it pays nothing. At \$70 it pays \$20 per covered unit. The Tuesday low doesn’t enter the calculation.
 
-Now suppose the stock is still at \$70 when the put expires. A \$90 strike means the put owes \$20 per share. Sell the token for \$70 and collect that \$20, and there is \$90 in cash per share for the position. That is where the floor comes from. The strike is the reference for the hedge payoff. A real buyer and a paying counterparty are what turn it into cash.
+The loan contract gives you time to repay. The put helps the lender afford that promise. They work together, but they can fail separately. A falsely reported trade or an unpaid treasury claim can leave the lender exposed. Neither gives the contract permission to sell early.
 
-For some borrowers, paying for the term is worth more than shaving a few points off the lending rate. Imagine you need cash for a week while another trade settles. Selling the shares now gives up the next week's upside. Borrowing against them with a liquidation trigger lets a bad afternoon make the same decision. A put-backed loan gives you a third choice and tells you its price before you take it.
+If you repay, you can claim your tokens and any put payoff the treasury delivers. In the rebound example, the put expires worthless. You still kept the rebound and avoided whatever liquidation costs the alternative loan would have charged. In a quiet week, you paid for protection you didn’t use.
+
+A fair option price doesn’t tell you how much you’ll collect on average. Prices reflect what people will pay to transfer risk. [The BIS explains why option prices and real-world probabilities differ.](https://www.bis.org/publications/volatility-concepts-and-risk-premium)
 
 ## How much hits your wallet?
 
-A higher strike covers more kinds of selloff. A \$95 put pays something if the stock finishes at \$92, where a \$90 put pays nothing. In a deeper crash, both pay, and the higher strike pays more. That gives the lender room to advance more against the same shares. It also gives the options desk a reason to charge you more.
+Pledge 100 tokens worth \$100 each. Assume seven full days from funding to expiry at 10% simple annual interest.
 
-Say the next strike up lets you borrow roughly \$475 more. If that put costs \$200 more, you come out about \$275 ahead in cash. If it costs \$550 more, you get a bigger loan and about \$75 less in your wallet. **Higher LTV, smaller wire.**
+| Put strike | Principal | Premium | Cash at funding | Repayment |
+| --- | ---: | ---: | ---: | ---: |
+| \$85 | \$8,025 | \$65 | \$7,960 | \$8,040.39 |
+| \$90 | \$8,500 | \$125 | **\$8,375** | **\$8,516.30** |
+| \$95 | \$8,975 | \$325 | \$8,650 | \$8,992.21 |
+| \$95, expensive quote | \$8,975 | \$675 | \$8,300 | \$8,992.21 |
 
-Options are a particularly good place to learn the difference between a screen price and your price. A market maker can offer a tight quote for a small trade and charge quite a bit more to cover your whole position. When everyone wants crash protection, the premium also reflects how scarce it is to find someone willing to sell it. A rich quote tells you what protection costs at that moment. It doesn't tell you a crash is coming.
+At \$90 the principal is 85% of the collateral’s market value. You receive **83.75%** after the premium. The week costs **\$141.30, or 1.69% of cash received**, before any payoff or fees. Only \$16.30 of that is interest. The other \$125 pays for the put.
 
-That's the value of quoting the credit and the hedge together. You can look at two strikes and decide whether the extra protection is worth the cash it costs you. If there isn't a put available at a workable price for the size and term, the loan doesn't fund.
+Now look at the last \$275 of cash. Moving from \$90 to the cheaper \$95 offer raises principal by \$475. The extra \$200 premium and \$0.91 interest add **\$200.91 to the week’s cost**. At the expensive quote, the larger loan delivers \$75 less cash than the \$90 offer.
+
+A higher strike also buys more protection. At a \$60 settlement the \$95 put pays \$500 more across the same 100 tokens. The payoff depends on the strike, settlement price and quantity. Borrowing less against the same position leaves that payoff unchanged. If you already have enough cash, compare the cost of the extra protection separately.
+
+## When the clock starts
+
+You choose the minimum cash you need, the most you’ll repay and the latest time funding would help. The [request](DESIGN.md#what-the-borrower-approves) locks collateral and reserves principal. The keeper waits for finality, then checks the price for the whole hedge.
+
+**Expiry stays fixed while you wait.** A delay shortens the funded term. Interest runs from funding to expiry. Repaying early still costs the full amount fixed at funding. The put stays open.
+
+If the quote exceeds your limit, the keeper can reject the request. Strictly after timeout, anyone can cancel a pending request. Either action releases the reservation and lets you claim your tokens. You pay no premium on an unfunded request.
+
+During the loan, a weekend gap can’t trigger a sale. Timing still matters when you need a repayment included before grace ends. A network delay can also hold up funding, settlement or the auction. The [testnet measurements](keeper/FINALITY.md) show why those deadlines need testing.
 
 ## Where the lender gets paid
 
-Put up 100 tokens worth \$100 each and choose the \$90 strike. Suppose you're offered a seven-day loan with \$8,500 in principal and a \$125 hedge premium. You get **\$8,375 today**. At 10% simple annual interest you owe **\$8,516.30 in seven days**. The interest is \$16.30. Most of the cost of this particular loan is the put. Quoting the annual interest rate alone would miss what you're actually paying.
+The \$90 strike on 100 tokens gives a \$9,000 reference value. With the example’s 5% buffer, Floor rejects a loan if principal plus interest could exceed **\$8,550**. A lower strike can mean you have to borrow less. Whether this beats another lender’s offer depends on how much cash each delivers, when it arrives and what it costs.
 
-The lender earns the interest and gets a matched hedge before putting principal at risk. If the stock falls and the borrower doesn't repay, the put can deliver cash while the collateral is losing value. That's a better starting point than counting on a buyer showing up at your liquidation level in the middle of a selloff.
+Suppose the stock settles at \$60. You miss repayment, including the six-hour grace period. The put pays the full \$3,000. The market can now auction all 100 tokens together.
 
-Suppose the stock settles at \$60 and the borrower defaults. The \$90 put pays the full \$30 per token, or \$3,000. At auction, nobody buys until the price falls to \$48 per token. Selling all 100 tokens brings in \$4,800. The lender recovers \$7,800 of the \$8,500 lent. That's a **\$700 principal loss**. The lender also misses out on \$16.30 in interest.
+| Winning bid per token | Sale plus put | What the vault receives |
+| --- | ---: | --- |
+| \$60 | \$9,000 | Full repayment. You can claim \$483.70 in surplus. |
+| \$55 | \$8,500 | All principal, no interest. |
+| \$48 | \$7,800 | A **\$700 principal loss** and \$16.30 of missed interest. |
+| No bid | \$3,000 held in the market | Nothing yet. The loss is still unknown. |
 
-How does the lender lose money when the put pays in full? The put covers the drop from \$90 to \$60. Selling \$12 below the settlement price costs \$1,200 across 100 tokens. The gap between the \$9,000 floor value and the \$8,500 principal absorbs only \$500 of that.
+The put pays on the stock. The auction sells a token, possibly hours later. A transfer restriction, a frozen redemption or a thin market can separate those prices. At \$48, the \$1,200 gap uses up the \$500 between reference value and principal and costs the vault the other \$700.
 
-Timing matters too. In the prototype, the put is bought and settled outside the lending contracts. Signed reports tell you who vouched for the trade and the settlement price. The lending market records settlement only when the hedge treasury delivers the full payoff due. Even a put that pays in full next week can't cover a cash need today.
+## What if you buy your own tokens back?
 
-## The bet
+Compare two ways to finish with the same 100 tokens. If you repay, you need \$8,516.30 up front. Claiming the \$3,000 payoff brings your net outlay to **\$5,516.30**. If you default and win the auction at \$48, you spend **\$4,800**. The payoff goes toward the loan.
 
-Floor's bet is that borrowers will pay a visible premium to keep their position through a bad tape, and that lenders can finance that trade when the hedge is executable and the remaining risks are worth the interest. Both sides can see the deal before the loan funds.
+The difference is **\$716.30**, exactly what the lender missed. Someone else can buy first, and fees and delays matter. Still, the incentive exists even when the hedge works perfectly. [The contract test](contracts/test/unit/FloorMarket.t.sol) follows both choices from the same loan.
 
-Pick a strike. See what it costs to keep the trade on.
+## What would make this work?
+
+A lender earns \$16.30 on a successful week. One \$700 loss consumes about 43 such interest payments. The example tells us how large a loss can be. It tells us nothing about how often it happens.
+
+A real loan needs an option at the right size and expiry, evidence that the keeper bought and held it, a treasury that can deliver the payoff, and a buyer for the tokens. A signature alone can’t supply those things. Without timely settlement, an unpaid loan can go to auction after the settlement deadline. A later payment can reach the vault after the original lender has exited.
+
+The [next test](DESIGN.md#compare-offers-for-the-same-cash) starts with one borrower who needs \$8,375 by a particular time. Which strike gets them that cash at an acceptable cost? At that same price, how much would a lender advance after seeing a real bid for all 100 tokens?

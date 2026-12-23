@@ -51,7 +51,7 @@ reviews:
         Production Solidity that custodies lender USDC and borrower collateral. Review as an auditor.
         Prioritise, in order: loss or lock of funds, accounting and rounding errors, access control,
         reentrancy, signature replay, price-input manipulation, and denial of exit paths.
-        Hard rules from CLAUDE.md; flag every violation:
+        Flag every violation of these contract rules:
         - Checks-effects-interactions everywhere; nonReentrant on every external state-changing
           function that moves tokens.
         - SafeERC20 for all transfers. Fee-on-transfer and rebasing tokens are unsupported; received
@@ -200,7 +200,7 @@ knowledge_base:
   code_guidelines:
     enabled: true
     filePatterns:
-      - "CLAUDE.md"
+      - "DESIGN.md"
       - "keeper/README.md"
   learnings:
     scope: local

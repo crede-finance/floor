@@ -1,10 +1,10 @@
 # Floor keepers
 
-The three Go commands operate a single Floor market. Hedge execution uses the simulated `SIM` venue. The relayer publishes a static test mark. The Hypercall and Hyperliquid adapters remain disabled pending venue documentation.
+The three Go commands operate a single Floor market. Hedge execution uses the simulated `SIM` venue. The relayer publishes a static test mark. Live Hypercall and Hyperliquid execution is disabled. None of these commands trades the dealer's inventory or moves proceeds between networks.
 
 ## Run on local Anvil
 
-Run `make -C keeper integration` from the repository root to start an isolated Anvil node, deploy the contracts, and exercise repayment, default, crash recovery and a pre-finality reorg.
+Run `make -C keeper integration` from the repository root to start an isolated Anvil node, deploy the contracts, and exercise repayment, default, crash recovery and a pre-finality reorg. The `controlled-20-minute-window` case runs the [approved mock request timeout](FINALITY.md) on Anvil. The other cases use 120 seconds. These tests exercise the contract setting locally. Testnet inclusion times remain unmeasured.
 
 For a local deployment, run `make -C keeper build` and copy `keeper.example.yaml` to a configuration file. Fill in the market address, the initial scan block and the simulated settlement relay. Use the same configuration and bbolt file for all three processes. The simulator and the hedgekeeper commit their records separately in that file so restart can recover a completed execution.
 
@@ -20,12 +20,20 @@ A keeper waits for external predecessors to finalize before it signs a successor
 
 The relayer keeps publishing to each address pinned by a simulated purchase until its expiry observation is recorded. Keep those addresses allow-listed for the relayer and readable by the RPC after changes to `simulated_settlement_relay`.
 
-Request and purchase state is scoped to the chain ID, genesis, market address and canonical market
-creation block hash. The keeper verifies the creation anchor during operation. `deployment_block`
-only controls the initial scan position. The keeper verifies the hash of its last scanned finalized block
-before replaying transactions or processing work. If a restored snapshot replaced that block, the keeper
-pauses and preserves its state for reconciliation. Reaching the old block height again does not clear
-the mismatch. A disposable local Anvil reset can start with a fresh state file.
+## Deployment identity and recovery
+
+State is scoped by chain ID, genesis, market address and the canonical hash of the market creation block.
+The keeper checks the constructor’s ownership event and its transaction receipt. The Solidity block
+number and configured scan start are hints. If neither locates the receipt, the RPC needs historical
+code for a creation search. Keep access to creation logs and receipts. A saved deployment under a
+contradictory block hash requires reconciliation before reuse.
+
+Set `deployment_block` to the creation receipt’s RPC height. A later start can omit requests.
+Correcting it downwards on the same database prepends the missing pages. Older databases without
+a recorded start replay once from the configured height. Each page commits coverage, audit entries
+and both work queues together. A restart resumes from the last committed page. Re-reading an
+identical origin preserves completed work. A conflicting origin, changed creation block or replaced
+finalized checkpoint stops processing. Returning to the same block number cannot clear a hash mismatch.
 
 Stop the old keeper binaries before upgrading. The new binaries migrate one legacy namespace with
 matching canonical request origins and rebuild its scan cursor. Each newly indexed request is added
@@ -46,8 +54,29 @@ Records from previous deployments remain under their original namespaces. Each s
 records its originating market scope. Replay checks that scope's history even when the sender is shared
 with another market. A history mismatch leaves the entry in place and pauses work. The keeper quarantines
 signed entries whose creation anchor was replaced or whose provenance is incomplete. This includes older
-journal formats without a market scope. Quarantined entries remain under `orphaned-transactions/` in bbolt. Older contracts without `deploymentBlock()`
-require access to historical code so the keeper can identify their creation block.
+journal formats without a market scope. Quarantined entries remain under `orphaned-transactions/` in bbolt.
+
+### If the sources disagree
+
+1. Stop all three processes. Preserve the full bbolt file and the deployment record together.
+   Work on a copy. Verify chain, genesis, market, creation receipt, finalized checkpoint and sender.
+   Keep the signed transaction history, including replacements and quarantined records.
+2. **Finalized chain state** owns request origins, status, funded execution identity and completed
+   effects. Scan from creation and compare the IDs through `nextRequestId() - 1` at the same finalized
+   block. Latest state can veto a submission. Wait for finalized evidence before retiring work.
+3. **The venue** owns execution, terms, premium, relay pin and settlement credit. **The journal**
+   owns authorized attempts, deadlines, signed bytes, nonce history and retry progress. If a
+   process stopped after execution, recover that same purchase by ID before any retry. The SIM
+   venue writes separately in the shared file. Replaying logs cannot recreate a lost SIM execution.
+   An empty replacement database cannot prove that a purchase never happened.
+4. Restore the matching state, correct the scan start and run the upgrade above. Allow discovery
+   to catch up over multiple passes for long histories. A pending request with a verified fill needs
+   funding work while eligible. A different or cancelled funding outcome leaves the fill with the
+   treasury. A funded loan needs settlement even after repayment or resolution, plus any open auction
+   work. With incomplete evidence, preserve the records and recover the original venue data before
+   resuming purchases. Never guess a settlement relay or buy again to fill a gap.
+
+### Monitoring
 
 Set `observability_addr` to a host and port, such as `127.0.0.1:9101`, to expose `/healthz`, `/livez`, and
 Prometheus-format `/metrics`. Use a different port for each keeper process. Readiness (`/healthz`) requires
@@ -69,13 +98,73 @@ block before those submissions can resume.
 
 ## Simulated quotes
 
-Optional CSVs use the header `underlying,strike,expiry,quantity,premium`. Strike uses 1e18 price units, expiry uses RFC 3339, quantity uses collateral base units and premium uses USDC base units. A CSV row must match all put terms and the quantity. Without a matching row the simulator prices the put from a fresh relay mark, the configured implied volatility and the spread. Simulated equity puts expire at 20:00 UTC. A quote expiring before an execution can be refreshed after reconciliation while the funding window is still open.
+Optional CSVs use the header `underlying,strike,expiry,quantity,premium`. Strike uses 1e18 price units, expiry uses RFC 3339, quantity uses collateral base units and premium uses USDC base units. A CSV row must match all put terms and the quantity. Without a matching row the simulator prices the put from a fresh relay mark, the configured implied volatility and the spread. A quote expiring before an execution can be refreshed after reconciliation while the funding window is still open.
+
+The [simulator](internal/venue/simulated.go) checks the equity expiry clock at CSV load, quote and purchase. It uses 16:00 New York time, normally 20:00 UTC in daylight time and 21:00 UTC in standard time. Eight previously listed NVDA dates in 2026 retained 20:00 UTC. For example, December 17 expires at 21:00 UTC and December 25 at 20:00 UTC. See [Hypercall's settlement rules](https://docs.hypercall.xyz/docs/venue-rules/oracles/). This offline check does not establish that a given date, strike or quantity trades.
+
+Check older CSVs against the exact instrument expiry before reusing them. A mismatched row stops loading. Never shift a recorded execution to a new hour. Reconciliation and settlement use the original fill's expiry and pinned relay.
+
+At expiry the simulator waits for complete finalized history from the pinned relay. It uses the
+latest eligible observation at or before expiry, no more than 60 seconds old. Incomplete history
+retries. Complete history with no eligible mark uses the strike, producing zero simulated payoff.
+A verified zero price instead pays the full floor value. A static heartbeat can keep a constant
+test price fresh. It supplies no evidence of a tradable market.
 
 ## Elysium testnet finality
 
-The keeper only buys after verifying the exact request event under the finalized head. Two read-only CLI modes cover pre-deployment sizing and post-deployment verification; neither requires signing keys:
+[December measurements and window comparison](FINALITY.md) · [Market design and risks](../DESIGN.md)
 
-- **Pre-deployment sizing (`--measure-finality`):** Run `keeper/bin/hedgekeeper --measure-finality --duration 1h --interval 5s --csv research/data/finality.csv` against the intended chain ID and RPC before deploying a market. It needs no `market`, `state_path`, or `simulated_settlement_relay` (and accepts an empty `FLOOR_KEEPER_CONFIG` with `FLOOR_CHAIN_ID` and `ELYSIUM_TESTNET_RPC_URL` or `FLOOR_RPC_URL`). Optional flags are `--interval` (default `5s`), `--csv` (per-sample CSV flushed each tick with redacted errors), and `--min-term` (default `72h`). The sampler verifies `eth_chainId` before starting, applies an independent `rpc_timeout` to every RPC call, counts RPC errors and head-behind-finalized anomalies without aborting, drops unfinalized tracked blocks across sampling gaps longer than `3 * interval`, and prints a partial JSON summary with `"completed": false` on `SIGINT` or `SIGTERM`. Output on `stdout` reports `p50`/`p95`/`p99`/`max` with `count`, `failures`, and `negative_count` for timestamp lag (`latest.Time - finalized.Time`), signed wall-clock time to finality, and signed head staleness, together with the four timing inputs and post-finality execution budget (`poll + callTimeout + quoteTTL + callTimeout + poll + signatureTTL`, `67 s` at defaults) from `worker.HedgeExecutionBudget`. The recommended `requestTimeout` is `roundUpToMinute(ceil(max TTF) + ceil(budget))` (with the `p99` variant printed alongside for comparison) and is checked against `FloorMarket` bounds (`30 s` to `1 h`, strictly below `minTerm`).
-- **Post-deployment Gate 2 check (`--check-finality`):** Run `keeper/bin/hedgekeeper --check-finality` against the deployed market configuration before enabling testnet keepers. This single-shot preflight reads the deployed market's `requestTimeout` and checks that current finality lag is strictly below it. The hedgekeeper also runs this preflight on testnet startup; it continues to reconcile existing purchases and expire requests when finalized blocks are available, while new buys require finalized lag to stay below the request's funding window.
+Both commands are read-only and need no keys. Build them with `make -C keeper build`. From the
+repository root, set `FLOOR_CHAIN_ID=99801` and supply the intended endpoint through
+`ELYSIUM_TESTNET_RPC_URL` or `FLOOR_RPC_URL`. The sampler needs no market, state or relay.
+Use a fresh output name because the sampler truncates the named CSV.
 
-On November 19, 2026 four samples from the public Elysium testnet RPC showed a 451-617 second gap between latest and finalized block timestamps, exceeding the 120-second default funding window in plan section 5.7. On December 11, 2026 a 1-hour `--measure-finality` run against the Alchemy Elysium testnet RPC (`645/645` samples, `0` RPC errors, `0` anomalies, `0` gaps, `4` finality jumps forming `3` complete ~15-minute batch intervals of `895`, `903`, and `916 s`) observed timestamp lag of `p50 479 s / p99 921 s / max 938 s`, wall-clock time to finality of `p50 476.13 s / p99 922.18 s / max 938.18 s` (`482` finalized tracked blocks), and head staleness of `p50 1.06 s / max 2.69 s` (provisional `1020 s` / 17-minute window with the `67 s` execution budget, ~14 s headroom). A follow-up 24-hour run completed on December 12, 2026 (`9967/10035` samples, `68` RPC errors, `0` anomalies, `23` sampling gaps totaling `9.09 h` across a `742.9 s` RPC outage and overnight host sleep, `597` dropped tracked blocks, `71` finality jumps, `14.91 h` active sampling). Normal uninterrupted batches stayed in the `889.20-927.42 s` range (median `905.29 s`, post-jump lag `19-43 s`, non-stall max TTF `950.95 s`, catch-up max `993.26 s`), but one gap-free `5570.71 s` (92.8-minute) on-chain finality stall (`16:05:12Z` to `17:38:03Z` on December 11, `0` RPC errors) drove overall lag to `p50 513 s / p95 2789 s / p99 5036 s / max 5590 s` and wall-clock TTF across `9322` finalized tracked blocks to `p50 511.16 s / p95 2970.56 s / p99 5070.56 s / max 5594.56 s` (head staleness `p50 1.03 s / max 3.16 s`, `0` negatives). With the `67 s` execution budget, the raw 24-hour recommendations (`5700 s` / 1h35m from max TTF; `5160 s` / 1h26m from p99 TTF) both exceed `FloorMarket`'s 1-hour (`3600 s`) cap (`window_valid: false`), pending the Amendment A8 decision before Gate 2.
+```sh
+FLOOR_KEEPER_CONFIG= keeper/bin/hedgekeeper --measure-finality \
+  --duration 1h --interval 5s --min-term 72h --csv research/data/new-finality.csv
+```
+
+An RPC response can show different blocks with the same timestamp. At the same height, however,
+latest and finalized must agree on the block hash. If the heads conflict, the keeper defers decisions
+that depend on that pair and keeps outstanding work for reconciliation. A consistent pair alone
+cannot prove that a particular request finalized.
+
+The sampler checks the chain ID and gives each RPC call its own timeout. The CSV records each
+attempt, redacted errors, gap markers and both header hashes on successful reads. JSON on stdout
+reports signed timing statistics and counts. A gap longer than three intervals drops pending heights.
+The sampler records the greatest unfinished age on either clock at the last successful observation
+before each gap and at the end. Exact-height hash conflicts are discarded. When finality jumps over a height, timing
+measures the crossing without verifying the intervening block hash.
+
+- The raw estimate is the first whole minute strictly above the maximum `funding_age_seconds`
+  plus the rounded-up execution budget. Funding age uses the later of host and latest-block time
+  at the crossing. Wall-clock time to finality stays signed and is reported separately. The p99 alternative is descriptive. The default budget is
+  `poll + RPC timeout + quote TTL + RPC timeout + poll + signature TTL` or **67 seconds**.
+- `window_within_contract_bounds` checks the maximum-based estimate against 30 seconds to one
+  hour inclusive and strictly below the configured minimum term. `window_valid` also requires a
+  completed run, a recent successful sample and no unfinished wait known to consume the proposed
+  window with the budget. No completed waits means no recommendation. Interruption produces
+  partial JSON. Check the exit code, failures and gaps as well as both flags.
+- After deployment, set `FLOOR_KEEPER_CONFIG` to the market configuration and run
+  `keeper/bin/hedgekeeper --check-finality`. This checks that the current timestamp lag plus
+  the execution budget is strictly below the deployed timeout. A single passing sample cannot
+  establish reliable funding. The testnet startup check warns on failure and keeps recovery running.
+
+### Purchase and cancellation deadlines
+
+Use the request’s snapshotted cutoff, `requestedAt + requestTimeout`, on both the chain and host
+clocks. Fresh quotes require more than the full execution budget remaining. For a buy, leave
+`RPC timeout + poll + signature TTL` (**41 seconds** at defaults) for the call to return, the next
+pass and funding inclusion. The persisted execution deadline is the earlier of that limit and
+quote expiry. Before submitting, the keeper checks the finalized origin again, checks for a busy
+sender nonce and refreshes funding eligibility. This cannot reserve a nonce or guarantee inclusion.
+
+Retries respect the tighter cutoff while reconciling earlier authorizations through their original
+deadlines. Already executed fills can fund through the inclusive contract cutoff. Orders that fail
+to fund are reconciled as treasury positions once final state establishes the outcome.
+
+The hedgekeeper discovers requests through finalized logs. During a stall it may not see an
+expired request yet. From the request receipt, verify the market and ID, then read the current
+status and snapshotted cutoff. If still pending **strictly after** that cutoff, anyone can submit
+`cancelRequest(id)`, including while paused. Confirm cancellation, then the borrower calls
+`claimCollateral()`. If funding won the race, follow the loan’s repayment terms instead.
